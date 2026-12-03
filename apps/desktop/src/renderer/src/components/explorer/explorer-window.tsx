@@ -360,6 +360,47 @@ function ExplorerBody({
     [openTab],
   );
 
+  /**
+   * A symbol's definition.
+   *
+   * Only the main process can say which root an absolute path belongs to, so
+   * the classification comes back first and decides the tab kind: an ordinary
+   * file tab inside the checkout (relative path, tree reveal, diff all apply),
+   * an `external` tab outside it (badge, no write-shaped commands). A jump
+   * within the same file reuses its tab and only moves the caret.
+   */
+  const openLocation = useCallback(
+    async (location: { absolutePath: string; line: number; column: number }) => {
+      const result = await window.desktopAPI.explorer.classify(location.absolutePath);
+      if (!result.ok) return;
+      const { path: absolute, origin, relative } = result.location;
+
+      if (origin === "worktree" && relative) {
+        openTab({
+          id: explorerTabId("file", relative, null),
+          kind: "file",
+          title: relative,
+          path: relative,
+          repoId: null,
+          line: location.line,
+          column: location.column,
+        });
+        return;
+      }
+
+      openTab({
+        id: explorerTabId("external", absolute),
+        kind: "external",
+        title: absolute,
+        path: absolute,
+        external: { origin },
+        line: location.line,
+        column: location.column,
+      });
+    },
+    [openTab],
+  );
+
   const openDiff = useCallback(
     (repoId: string, entry: ExplorerFileEntry, base: string | null) => {
       openTab({
@@ -675,6 +716,7 @@ function ExplorerBody({
                 target={target}
                 refreshToken={refreshToken}
                 strings={strings}
+                onOpenLocation={openLocation}
               />
             ))}
           </section>
@@ -701,6 +743,7 @@ function ExplorerTabPane({
   target,
   refreshToken,
   strings,
+  onOpenLocation,
 }: {
   tab: ExplorerTab;
   visible: boolean;
@@ -708,6 +751,11 @@ function ExplorerTabPane({
   target: ExplorerTarget;
   refreshToken: number;
   strings: ExplorerStrings;
+  onOpenLocation: (location: {
+    absolutePath: string;
+    line: number;
+    column: number;
+  }) => Promise<void>;
 }) {
   const token = useVisibleRefreshToken(visible, refreshToken);
 
@@ -728,6 +776,7 @@ function ExplorerTabPane({
           refreshToken={token}
           visible={visible}
           strings={strings}
+          onOpenLocation={onOpenLocation}
         />
       ) : tab.kind === "external" ? (
         /*

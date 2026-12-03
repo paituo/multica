@@ -14,6 +14,7 @@ import { CodeToolbar } from "./code-toolbar";
 import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
 import { FileStage } from "./file-stage";
 import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
+import { activeConnection, connectLanguageServer } from "./lsp-client";
 import { PreviewFindBar } from "./preview-find-bar";
 import { useHighlightMatches, usePreviewMatches } from "./preview-find";
 import "./preview-find.css";
@@ -63,6 +64,7 @@ export function FileViewer({
   refreshToken,
   visible,
   strings,
+  onOpenLocation,
 }: {
   target: ExplorerTarget;
   /** Repository the file lives in; `null` for the target root itself. */
@@ -87,8 +89,21 @@ export function FileViewer({
    */
   visible: boolean;
   strings: ExplorerStrings;
+  /**
+   * Open a symbol's definition. The viewer finds the location; deciding what
+   * kind of tab it deserves (ordinary file inside the checkout, `external`
+   * outside it) belongs to the window, which owns the tab strip.
+   */
+  onOpenLocation?: (location: { absolutePath: string; line: number; column: number }) => void;
 }) {
   const [state, setState] = useState<ViewerState>({ status: "loading" });
+  /**
+   * Absolute path on disk, once known. It is what turns the Monaco model into
+   * something gopls can address: a `file://` URI instead of an `inmemory://`
+   * one, so `textDocument/definition` has a document to answer about and a
+   * definition can point back into this file.
+   */
+  const [absolutePath, setAbsolutePath] = useState<string | null>(external ? path : null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -208,6 +223,16 @@ export function FileViewer({
       ? window.desktopAPI.explorer.readExternal(path)
       : window.desktopAPI.explorer.readFile(target, path, { repoId });
 
+    // The model needs a `file://` URI for gopls to address it, and the renderer
+    // cannot build one from a relative path. An external file already is one.
+    const absoluteRequest = external
+      ? Promise.resolve({ ok: true as const, absolutePath: path })
+      : window.desktopAPI.explorer.absolutePath(target, path, { repoId });
+    void absoluteRequest.then((result) => {
+      if (cancelled) return;
+      setAbsolutePath(result.ok ? result.absolutePath : null);
+    });
+
     void request.then((result) => {
       if (cancelled) return;
       if (!result.ok) {
@@ -274,11 +299,14 @@ export function FileViewer({
     if (!editor || text === null) return;
 
     const seq = (modelSeq.current += 1);
-    const model = monaco.editor.createModel(
-      text,
-      language,
-      monaco.Uri.parse(`inmemory://v/${seq}/${encodeURIComponent(baseName(path))}`),
-    );
+    // A real URI when the absolute path is known, so the model is addressable
+    // by the language server. The `inmemory:` fallback keeps a file readable
+    // when the absolute-path channel refused (a path deleted since the tab was
+    // opened) instead of blanking the document.
+    const uri = absolutePath
+      ? monaco.Uri.file(absolutePath)
+      : monaco.Uri.parse(`inmemory://v/${seq}/${encodeURIComponent(baseName(path))}`);
+    const model = monaco.editor.createModel(text, language, uri);
     const previous = modelRef.current;
     // Regaining focus re-reads the file (D13); the reader should not be thrown
     // back to line 1 because an agent touched the file they are reading.
@@ -287,7 +315,7 @@ export function FileViewer({
     modelRef.current = model;
     previous?.dispose();
     if (previous) editor.setScrollTop(scrollTop);
-  }, [text, language, path, monacoReady]);
+  }, [text, language, path, monacoReady, absolutePath]);
 
   /**
    * Jump to a search hit.
@@ -309,6 +337,92 @@ export function FileViewer({
     editor.setPosition({ lineNumber: line, column: Math.max(1, revealColumn ?? 1) });
     editor.focus();
   }, [text, path, revealLine, revealColumn, monacoReady]);
+
+  // --- language server -----------------------------------------------------
+
+  /**
+   * `idle` until a Go file in the checkout asks for a server; `unavailable`
+   * means this machine has no gopls, or the directory has no module. The tab
+   * still reads perfectly well in both cases — a language service is an
+   * addition, never a precondition.
+   */
+  const [lspState, setLspState] = useState<"idle" | "connecting" | "ready" | "unavailable">("idle");
+  /**
+   * Standard-library and module files are outside every workspace view. gopls
+   * would treat them as orphan documents, so they are read, highlighted and
+   * jumped *to* but never synchronised.
+   */
+  const servicesGo = language === "go" && !external;
+
+  useEffect(() => {
+    if (!monacoReady || !servicesGo) return;
+    let alive = true;
+    setLspState((previous) => (previous === "ready" ? previous : "connecting"));
+    void connectLanguageServer(target, repoId).then((result) => {
+      if (!alive) return;
+      setLspState(result.state === "ready" ? "ready" : "unavailable");
+    });
+    return () => {
+      alive = false;
+    };
+  }, [monacoReady, servicesGo, target, repoId]);
+
+  /**
+   * F12 / Ctrl-click on a symbol.
+   *
+   * The request goes through the client rather than a Monaco provider: a
+   * provider would have to open the result itself, and opening a tab is the
+   * window's decision, not the editor's. Here the viewer only produces a
+   * location and hands it up.
+   */
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || lspState !== "ready" || !onOpenLocation) return;
+    const connection = activeConnection();
+    if (!connection) return;
+
+    const jump = async (position: monaco.Position): Promise<void> => {
+      const model = editor.getModel();
+      if (!model) return;
+      try {
+        const answer = await connection.client.sendRequest<unknown>("textDocument/definition", {
+          textDocument: { uri: model.uri.toString() },
+          position: { line: position.lineNumber - 1, character: position.column - 1 },
+        });
+        const definition = firstDefinition(answer);
+        if (!definition) return;
+        onOpenLocation({
+          absolutePath: monaco.Uri.parse(definition.uri).fsPath,
+          line: definition.line + 1,
+          column: definition.character + 1,
+        });
+      } catch {
+        // Server gone or request cancelled: the document is still readable.
+      }
+    };
+
+    const action = editor.addAction({
+      id: "explorer.goToDefinition",
+      label: strings.goToDefinition,
+      keybindings: [monaco.KeyCode.F12],
+      run: (instance) => {
+        const position = instance.getPosition();
+        if (position) void jump(position);
+      },
+    });
+    const click = editor.onMouseDown((event) => {
+      // Ctrl on Windows/Linux, Cmd on macOS — the same chord as VS Code.
+      if (!event.event.ctrlKey && !event.event.metaKey) return;
+      const position = event.target.position;
+      if (!position) return;
+      event.event.preventDefault();
+      void jump(position);
+    });
+    return () => {
+      action.dispose();
+      click.dispose();
+    };
+  }, [lspState, onOpenLocation, strings.goToDefinition]);
 
   // Options are pushed, never re-created: `updateOptions` keeps the scroll
   // position and the find widget alive. This also covers the case where the
@@ -511,4 +625,32 @@ export function FileViewer({
 function baseName(path: string): string {
   const index = path.lastIndexOf("/");
   return index >= 0 ? path.slice(index + 1) : path;
+}
+
+/**
+ * First usable entry of a `textDocument/definition` answer.
+ *
+ * LSP allows three shapes and servers pick freely: a single `Location`, an array
+ * of them, or `LocationLink`s that carry `targetUri` / `targetSelectionRange`.
+ * Go to definition on a method usually answers with one of each in a
+ * sub-selection, so taking the first is the behaviour every editor has.
+ */
+function firstDefinition(
+  answer: unknown,
+): { uri: string; line: number; character: number } | null {
+  const entries = Array.isArray(answer) ? answer : answer ? [answer] : [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const uri = record.targetUri ?? record.uri;
+    if (typeof uri !== "string") continue;
+    const range = (record.targetSelectionRange ?? record.targetRange ?? record.range) as
+      | { start?: { line?: unknown; character?: unknown } }
+      | undefined;
+    const line = range?.start?.line;
+    if (typeof line !== "number") continue;
+    const character = range?.start?.character;
+    return { uri, line, character: typeof character === "number" ? character : 0 };
+  }
+  return null;
 }
