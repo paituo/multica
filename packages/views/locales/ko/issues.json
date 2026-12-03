@@ -1068,7 +1068,8 @@
     "delete_issue": "태스크 삭제",
     "mark_duplicate": "중복으로 표시...",
     "open_in_new_window": "새 창에서 열기",
-    "open_in_explorer": "탐색기 창에서 열기"
+    "open_in_explorer": "탐색기 창에서 열기",
+    "open_in_explorer_no_workdir": "아직 작업 디렉터리가 없습니다(이 머신에서 실행된 적이 없음)"
   },
   "pickers": {
     "custom_property": {

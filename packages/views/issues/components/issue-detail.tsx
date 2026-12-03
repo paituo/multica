@@ -1844,6 +1844,14 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   useEffect(() => {
     if (timelineLoading || commentTasksLoading) releaseLandingChrome();
   }, [timelineLoading, commentTasksLoading, releaseLandingChrome]);
+  // An issue that has never run has no working directory to reveal, and a run
+  // that happened on another machine carries no path we can open here. Both
+  // land on `undefined` — the button then explains itself instead of taking a
+  // click and doing nothing.
+  const explorerTarget = useMemo(
+    () => resolveWorkdirCopyTarget(commentTasks ?? []),
+    [commentTasks],
+  );
   const enteringRunIds = useNewRunIds(id, commentTasks);
   const previousCommentRuns = useRef(new Map<string, CommentRun[]>());
   const { runs: commentRuns, timeline: displayTimeline, standaloneRuns } = useMemo(() => {
@@ -3882,18 +3890,27 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 label={t(($) => $.actions.open_in_explorer)}
                 tooltipSide="bottom"
                 className="text-muted-foreground"
+                disabled={commentTasksLoading || !explorerTarget}
+                disabledReason={
+                  commentTasksLoading
+                    ? undefined
+                    : t(($) => $.actions.open_in_explorer_no_workdir)
+                }
                 onClick={() => {
-                  const target = resolveWorkdirCopyTarget(commentTasks ?? []);
-                  if (!target) return;
+                  if (!explorerTarget) return;
                   navigation.openExplorerInNewWindow?.({
                     path: paths.issueDetail(issueRouteRef(issue)),
                     title: issue.identifier ?? issue.title,
                     // Only one root exists per task state: while the task runs
                     // the worktree is live; once it finishes the worktree is
                     // removed and only the project directory remains.
-                    worktree: target.source === "task_workdir" ? target.path : null,
-                    project: target.source === "durable_project_directory" ? target.path : null,
-                    branch: target.branchName ?? null,
+                    worktree:
+                      explorerTarget.source === "task_workdir" ? explorerTarget.path : null,
+                    project:
+                      explorerTarget.source === "durable_project_directory"
+                        ? explorerTarget.path
+                        : null,
+                    branch: explorerTarget.branchName ?? null,
                   });
                 }}
               >

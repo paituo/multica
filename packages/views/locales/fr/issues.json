@@ -1124,7 +1124,8 @@
     "delete_issue": "Supprimer la tâche",
     "mark_duplicate": "Marquer comme doublon...",
     "open_in_new_window": "Ouvrir dans une nouvelle fenêtre",
-    "open_in_explorer": "Ouvrir dans la fenêtre explorateur"
+    "open_in_explorer": "Ouvrir dans la fenêtre explorateur",
+    "open_in_explorer_no_workdir": "Pas encore de répertoire de travail : cette tâche n'a jamais été exécutée sur cette machine"
   },
   "pickers": {
     "custom_property": {

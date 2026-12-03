@@ -1123,7 +1123,9 @@
     "add_blocking": "Bloquear outra tarefa...",
     "delete_issue": "Excluir tarefa",
     "mark_duplicate": "Marcar como duplicada...",
-    "open_in_new_window": "Abrir em nova janela"
+    "open_in_new_window": "Abrir em nova janela",
+    "open_in_explorer": "Abrir na janela do explorador",
+    "open_in_explorer_no_workdir": "Ainda não há diretório de trabalho: esta tarefa não foi executada nesta máquina"
   },
   "pickers": {
     "custom_property": {

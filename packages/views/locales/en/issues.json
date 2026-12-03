@@ -1124,7 +1124,8 @@
     "delete_issue": "Delete issue",
     "mark_duplicate": "Mark as duplicate...",
     "open_in_new_window": "Open in new window",
-    "open_in_explorer": "Open in explorer window"
+    "open_in_explorer": "Open in explorer window",
+    "open_in_explorer_no_workdir": "No working directory yet — this task has not run on this machine"
   },
   "pickers": {
     "custom_property": {

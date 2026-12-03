@@ -1039,7 +1039,8 @@
     "identifier_copied": "{{identifier}} copiado",
     "stop_agent_run": "Detener la ejecución de {{name}}",
     "open_in_new_window": "Abrir en una ventana nueva",
-    "open_in_explorer": "Abrir en la ventana del explorador"
+    "open_in_explorer": "Abrir en la ventana del explorador",
+    "open_in_explorer_no_workdir": "Todavía no hay directorio de trabajo: esta tarea no se ha ejecutado en esta máquina"
   },
   "pickers": {
     "custom_property": {

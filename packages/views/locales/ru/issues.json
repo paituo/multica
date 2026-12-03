@@ -1235,7 +1235,8 @@
     "locate_in_sidebar": "Показать на боковой панели",
     "restore_to_inbox": "Вернуть во входящие",
     "open_in_new_window": "Открыть в новом окне",
-    "open_in_explorer": "Открыть в окне проводника"
+    "open_in_explorer": "Открыть в окне проводника",
+    "open_in_explorer_no_workdir": "Рабочего каталога пока нет: задача не запускалась на этой машине"
   },
   "pickers": {
     "custom_property": {
