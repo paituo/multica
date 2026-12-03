@@ -1,5 +1,3 @@
-import { stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import { ipcMain, webContents, type IpcMainInvokeEvent } from "electron";
 import {
   LSP_ATTACH_CHANNEL,
@@ -17,6 +15,7 @@ import {
   sessionForHandle,
   setMessageSink,
 } from "./lsp/registry";
+import { goWorkspaceAncestor, resolveGoRoot } from "./lsp/workspace";
 
 /**
  * IPC surface for the explorer's language server.
@@ -45,7 +44,12 @@ export function setupLspIpc(): void {
 
   ipcMain.handle(
     LSP_ATTACH_CHANNEL,
-    async (event: IpcMainInvokeEvent, target: unknown, repoId: unknown): Promise<LspAttachResult> => {
+    async (
+      event: IpcMainInvokeEvent,
+      target: unknown,
+      repoId: unknown,
+      filePath: unknown,
+    ): Promise<LspAttachResult> => {
       watchWindow(event);
 
       const resolved = await resolveWindowRoot(
@@ -56,11 +60,18 @@ export function setupLspIpc(): void {
       if (!("root" in resolved)) {
         return { ok: false, reason: mapFailure(resolved.reason), message: resolved.message };
       }
-      if (!(await hasGoWorkspace(resolved.root))) {
-        return { ok: false, reason: "no-module" };
-      }
 
-      const attached = await attachSession(event.sender.id, resolved.root);
+      // The root is resolved from the file, not from the window: a task worktree
+      // is a container, and the `go.work` lives in the checkout inside it. See
+      // `lsp/workspace.ts` for why the window root alone cannot work.
+      const origin = await resolveGoRoot(
+        typeof filePath === "string" && filePath.length > 0 ? filePath : null,
+        resolved.root,
+      );
+      if (!origin) return { ok: false, reason: "no-module" };
+
+      const attached = await attachSession(event.sender.id, origin.root);
+      diag(`attach ${origin.via} root=${origin.root} -> ${attached.ok ? "ok" : attached.reason}`);
       return attached;
     },
   );
@@ -92,32 +103,25 @@ function mapFailure(reason: string): LspFailureReason {
 }
 
 /**
+ * One line per attach, dev only. `no-module` and `no-server` are the two
+ * failures a reader can act on (wrong directory, missing toolchain), and
+ * without a line here both look like "the outline is empty for no reason".
+ */
+function diag(message: string): void {
+  if (!process.env.ELECTRON_RENDERER_URL && process.env.NODE_ENV !== "development") return;
+  console.log(`[lsp] ${message}`);
+}
+
+/**
  * A Go workspace is a directory that has — or sits under — a `go.mod` or
  * `go.work`. Checked before spawning because `gopls` with no module starts,
  * logs nothing useful, and answers every request with an empty result, which
  * from the UI is indistinguishable from "the server is slow".
  *
  * The walk stops at the first directory containing either file, mirroring the
- * way the Go toolchain resolves a module from the working directory.
+ * way the Go toolchain resolves a module from the working directory. Kept
+ * exported for the tests that pin that rule.
  */
 export async function hasGoWorkspace(root: string): Promise<boolean> {
-  let current = root;
-  for (let depth = 0; depth < 8; depth += 1) {
-    if (await exists(join(current, "go.work")) || (await exists(join(current, "go.mod")))) {
-      return true;
-    }
-    const parent = dirname(current);
-    if (parent === current) return false;
-    current = parent;
-  }
-  return false;
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
+  return (await goWorkspaceAncestor(root)) !== null;
 }

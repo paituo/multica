@@ -57,12 +57,23 @@ export type LspAttachRequest = {
   target: ExplorerTarget;
   /** Repository id from the sidebar grouping; `null`/`"root"` is the target root. */
   repoId?: string | null;
+  /**
+   * Absolute path of the file the reader is looking at. The server's root is
+   * derived from it — the nearest `go.work` / `go.mod` above the file — because
+   * a task worktree is a container and its Go module lives in the checkout
+   * inside it. Omitted, the root is guessed from the window directory.
+   */
+  filePath?: string | null;
 };
 
 /** The `desktopAPI.lsp` surface, mirrored by the preload bridge. */
 export type LspApi = {
-  /** Start (or join) the server for this window's directory. Idempotent per window. */
-  attach: (target: ExplorerTarget, repoId?: string | null) => Promise<LspAttachResult>;
+  /** Start (or join) the server for this file's module. Idempotent per window. */
+  attach: (
+    target: ExplorerTarget,
+    repoId?: string | null,
+    filePath?: string | null,
+  ) => Promise<LspAttachResult>;
   /** One JSON-RPC message to the server. Silently dropped for a stale handle. */
   send: (sessionId: string, message: LspMessage) => void;
   detach: (sessionId: string) => void;

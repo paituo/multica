@@ -535,8 +535,12 @@ const desktopAPI = {
    * aimed at another window's server.
    */
   lsp: {
-    attach: (target: ExplorerTarget, repoId?: string | null): Promise<LspAttachResult> =>
-      ipcRenderer.invoke(LSP_ATTACH_CHANNEL, target, repoId ?? null),
+    attach: (
+      target: ExplorerTarget,
+      repoId?: string | null,
+      filePath?: string | null,
+    ): Promise<LspAttachResult> =>
+      ipcRenderer.invoke(LSP_ATTACH_CHANNEL, target, repoId ?? null, filePath ?? null),
     send: (sessionId: string, message: LspMessage): void => {
       ipcRenderer.send(LSP_SEND_CHANNEL, sessionId, message);
     },
