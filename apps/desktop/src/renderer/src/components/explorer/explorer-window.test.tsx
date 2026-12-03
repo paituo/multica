@@ -252,7 +252,9 @@ describe("ExplorerWindow tab menu", () => {
     fireEvent.click(screen.getByRole("button", { name: strings.git }));
     await openTabAndSettle("file", "src/c.ts");
 
-    fireEvent.contextMenu(screen.getByRole("tab", { name: "src/c.ts" }), {
+    // The strip shows the file name only (VS Code's default label format), so
+    // the tab is addressed by `c.ts` while its tooltip still carries the path.
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "c.ts" }), {
       clientX: 120,
       clientY: 40,
       button: 2,
