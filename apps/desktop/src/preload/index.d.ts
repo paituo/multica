@@ -11,6 +11,7 @@ import type {
 } from "../shared/issue-window";
 import type { ExplorerWindowRequest } from "../shared/explorer-window";
 import type { ExplorerApi } from "../shared/explorer-api";
+import type { LspApi } from "../shared/lsp-api";
 import type {
   ManualUpdateCheckResult,
   UpdaterDownloadState,
@@ -208,6 +209,11 @@ interface DesktopAPI {
   ) => Promise<{ ok: true } | { ok: false; reason: "invalid_request" }>;
   /** Read-only filesystem and git access for this explorer window. */
   explorer: ExplorerApi;
+  /**
+   * Language server for the Go files this window can open. Sessions are keyed
+   * by worktree in the main process, so two windows on one task share a server.
+   */
+  lsp: LspApi;
   /** Tell main which workspace this main window shows (null while none). */
   reportWindowWorkspace: (workspaceSlug: string | null) => void;
   /** Workspaces shown by the other main windows (synchronous). */

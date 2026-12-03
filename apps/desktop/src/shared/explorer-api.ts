@@ -31,6 +31,7 @@ export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
  */
 export const EXPLORER_ABSOLUTE_PATH_CHANNEL = "explorer:absolute-path";
 export const EXPLORER_SHOW_IN_FOLDER_CHANNEL = "explorer:show-in-folder";
+export const EXPLORER_CLASSIFY_CHANNEL = "explorer:classify";
 /**
  * The one channel that takes an absolute path, and the only one that can read
  * outside the task directory.
@@ -290,6 +291,31 @@ export type ExplorerApi = {
     path: string,
     options?: ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ absolutePath: string }>>;
+  /**
+   * Decide where an absolute path belongs — the task's own tree, the standard
+   * library, or a module — without reading it.
+   *
+   * A symbol jump answers with an absolute path and nothing else, and the tab
+   * it should open is not the same kind in the three cases: inside the checkout
+   * it is an ordinary file tab (relative path, tree reveal, diff all work),
+   * outside it is an `external` tab with a badge and no write-shaped commands.
+   */
+  classify: (absolutePath: string) => Promise<ExplorerResult<{ location: ExplorerLocation }>>;
+};
+
+/**
+ * Where an absolute path lives, as the classifier sees it.
+ *
+ * `relative` is present only for `origin: "worktree"` — it is what makes the
+ * jump land in an ordinary tab instead of an external one. `null` means "not
+ * relative to the window's roots", which for a worktree path can only happen
+ * when it belongs to the other target (project vs worktree).
+ */
+export type ExplorerLocation = {
+  /** Absolute, symlink-resolved. */
+  path: string;
+  origin: ExplorerExternalOrigin;
+  relative: string | null;
 };
 
 /**

@@ -22,7 +22,17 @@ import {
 } from "../shared/issue-window";
 import type { ExplorerWindowRequest } from "../shared/explorer-window";
 import {
+  LSP_ATTACH_CHANNEL,
+  LSP_DETACH_CHANNEL,
+  LSP_RECEIVE_CHANNEL,
+  LSP_SEND_CHANNEL,
+  type LspApi,
+  type LspAttachResult,
+  type LspMessage,
+} from "../shared/lsp-api";
+import {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
@@ -45,6 +55,7 @@ import {
   type ExplorerFileContent,
   type ExplorerFileEntry,
   type ExplorerFilePair,
+  type ExplorerLocation,
   type ExplorerRepoEntry,
   type ExplorerRepoOptions,
   type ExplorerResult,
@@ -509,7 +520,43 @@ const desktopAPI = {
       options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ absolutePath: string }>> =>
       ipcRenderer.invoke(EXPLORER_SHOW_IN_FOLDER_CHANNEL, target, path, options),
+    classify: (
+      absolutePath: string,
+    ): Promise<ExplorerResult<{ location: ExplorerLocation }>> =>
+      ipcRenderer.invoke(EXPLORER_CLASSIFY_CHANNEL, absolutePath),
   } satisfies ExplorerApi,
+  /**
+   * Language server for this window's Go files.
+   *
+   * The renderer owns the protocol: these four calls start a session, push one
+   * JSON-RPC message in, take messages out, and stop. No method here names a
+   * directory — the main process resolves the window's own roots — and the
+   * handle is scoped to this window's webContents id, so a message cannot be
+   * aimed at another window's server.
+   */
+  lsp: {
+    attach: (target: ExplorerTarget, repoId?: string | null): Promise<LspAttachResult> =>
+      ipcRenderer.invoke(LSP_ATTACH_CHANNEL, target, repoId ?? null),
+    send: (sessionId: string, message: LspMessage): void => {
+      ipcRenderer.send(LSP_SEND_CHANNEL, sessionId, message);
+    },
+    detach: (sessionId: string): void => {
+      ipcRenderer.send(LSP_DETACH_CHANNEL, sessionId);
+    },
+    onMessage: (listener: (sessionId: string, message: LspMessage) => void): (() => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        sessionId: string,
+        message: LspMessage,
+      ): void => {
+        listener(sessionId, message);
+      };
+      ipcRenderer.on(LSP_RECEIVE_CHANNEL, handler);
+      return () => {
+        ipcRenderer.off(LSP_RECEIVE_CHANNEL, handler);
+      };
+    },
+  } satisfies LspApi,
   /** Tell main which workspace this main window shows (null while none). */
   reportWindowWorkspace: (workspaceSlug: string | null) =>
     ipcRenderer.send(WINDOW_WORKSPACE_REPORT_CHANNEL, workspaceSlug),

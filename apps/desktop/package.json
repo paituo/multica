@@ -70,6 +70,7 @@
     "shadcn": "catalog:",
     "sonner": "catalog:",
     "tw-animate-css": "catalog:",
+    "vscode-jsonrpc": "10.0.2",
     "zustand": "catalog:"
   },
   "devDependencies": {

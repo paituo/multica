@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
@@ -26,6 +27,7 @@ import {
   type ExplorerFileContent,
   type ExplorerFileEntry,
   type ExplorerFilePair,
+  type ExplorerLocation,
   type ExplorerRepoEntry,
   type ExplorerResult,
   type ExplorerRootInfo,
@@ -42,7 +44,7 @@ import {
   parseSubmoduleStatus,
 } from "./explorer-git-parse";
 import { existingDirectory, failure, resolveInside } from "./explorer-paths";
-import { discoverGoRoots, readExternalFile } from "./explorer-external";
+import { classifyExternal, discoverGoRoots, readExternalFile } from "./explorer-external";
 
 /**
  * Filesystem and git access for task explorer windows.
@@ -261,7 +263,7 @@ function samePath(left: string, right: string): boolean {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-type ResolvedTarget = { root: string; target: ExplorerTarget; repoId: string | null };
+export type ResolvedTarget = { root: string; target: ExplorerTarget; repoId: string | null };
 
 async function rootForTarget(
   roots: ExplorerRoots,
@@ -293,6 +295,38 @@ async function rootForTarget(
   const dir = await existingDirectory(inside);
   if (!dir) return failure("not-a-directory", `${inside} is gone`);
   return { root: dir, target: kind, repoId };
+}
+
+/**
+ * Resolve `target` + `repoId` against the roots this window was opened on.
+ *
+ * Exported for the language-server channel: attaching gopls to a directory the
+ * window does not own would be the same escape the explorer's own channels
+ * refuse, and a second copy of the containment logic is a second place to get
+ * it wrong.
+ */
+export async function resolveWindowRoot(
+  event: IpcMainInvokeEvent,
+  target: unknown,
+  repoId: string | null,
+): Promise<ResolvedTarget | ExplorerFailure> {
+  const roots = await rootsForWindow(event);
+  if (!roots) return failure("no-root", "Window has no registered roots");
+  return rootForTarget(roots, target, repoId);
+}
+
+/**
+ * `target` relative to `root`, in git's forward-slash form, or null when it is
+ * outside. Windows compares case-insensitively, so a differently-cased drive
+ * letter must not make a file look external.
+ */
+function relativeInside(root: string | null, target: string): string | null {
+  if (!root) return null;
+  const value = relative(root, target);
+  if (!value || value.startsWith("..") || value.includes(`..${sep}`) || /^[A-Za-z]:/.test(value)) {
+    return null;
+  }
+  return value.split(sep).join("/");
 }
 
 // --- collectors -----------------------------------------------------------
@@ -1478,6 +1512,34 @@ export function setupExplorerIpc(): void {
       if (!roots) return failure("no-root");
       const goRoots = await discoverGoRoots();
       return readExternalFile(path, [roots.worktree, roots.project], goRoots);
+    },
+  );
+
+  /**
+   * Where an absolute path belongs, without reading it.
+   *
+   * A symbol jump hands back an absolute path and nothing else; the tab that
+   * should open is not the same kind for the three possible answers. Inside the
+   * checkout it is an ordinary file tab — relative path, tree reveal, diff —
+   * which is why `relative` is computed here rather than in the renderer: only
+   * the main process knows which root the path is under.
+   */
+  ipcMain.handle(
+    EXPLORER_CLASSIFY_CHANNEL,
+    async (event, path: unknown): Promise<ExplorerResult<{ location: ExplorerLocation }>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const goRoots = await discoverGoRoots();
+      const home = await classifyExternal(path, [roots.worktree, roots.project], goRoots);
+      if ("ok" in home) return home;
+      return ok({
+        location: {
+          path: home.root,
+          origin: home.origin,
+          relative:
+            relativeInside(roots.worktree, home.root) ?? relativeInside(roots.project, home.root),
+        },
+      });
     },
   );
 

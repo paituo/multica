@@ -29,6 +29,7 @@ import {
   setupExplorerIpc,
   unregisterExplorerRoots,
 } from "./explorer-ipc";
+import { setupLspIpc } from "./lsp-ipc";
 import { configureLinuxFileDialogs } from "./linux-file-dialog";
 import { openExternalSafely, downloadURLSafely } from "./external-url";
 import { installContextMenu } from "./context-menu";
@@ -1316,6 +1317,7 @@ if (!gotTheLock) {
     setupThemeFolder();
     setupVoiceInput();
     setupExplorerIpc();
+    setupLspIpc();
 
     // Registered after the updater and daemon gates, so a quit they hold
     // (busy daemon, pending install) leaves the session writable; only the
