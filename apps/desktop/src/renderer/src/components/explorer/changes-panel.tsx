@@ -135,17 +135,30 @@ export function ChangesPanel({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto">
-        {gitRepos.map((repo) => {
+      {/*
+       * A column, not a plain scroll box: the last repository's graph takes the
+       * leftover height. Before this, a short change set under a short graph
+       * left half the sidebar blank — it looked like a panel that had failed to
+       * load, and there was nothing to collapse. Letting the graph grow fills
+       * that space with more commits instead of nothing.
+       */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-auto">
+        {gitRepos.map((repo, index) => {
           const open = !collapsed.has(repo.id);
+          const last = index === gitRepos.length - 1;
+          const grow = open && last;
           return (
-            <section key={repo.id} data-explorer-changes-repo={repo.id}>
+            <section
+              key={repo.id}
+              data-explorer-changes-repo={repo.id}
+              className={grow ? "flex min-h-0 flex-1 flex-col" : "shrink-0"}
+            >
               <button
                 type="button"
                 onClick={() => toggleSection(repo.id)}
                 aria-expanded={open}
                 title={repo.path}
-                className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-accent/40"
+                className="flex w-full shrink-0 items-center gap-1.5 px-2 py-1 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-accent/40"
               >
                 {open ? (
                   <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
@@ -167,22 +180,27 @@ export function ChangesPanel({
                   </span>
                 )}
               </button>
-              <div className={open ? "block" : "hidden"}>
-                <ChangeList
-                  target={target}
-                  repoId={repo.id}
-                  refreshToken={refreshToken}
-                  filter={filter}
-                  view={view}
-                  showUntracked={showUntracked}
-                  selectedPath={selected?.repoId === repo.id ? selected.path : null}
-                  onOpenDiff={(entry, base) => onOpenDiff(repo.id, entry, base)}
-                  strings={strings}
-                />
+              <div className={open ? (grow ? "flex min-h-0 flex-1 flex-col" : "block") : "hidden"}>
+                {/* The change list is content-sized: it scrolls as part of the
+                    panel, so the graph is the one element that may take slack. */}
+                <div className="shrink-0">
+                  <ChangeList
+                    target={target}
+                    repoId={repo.id}
+                    refreshToken={refreshToken}
+                    filter={filter}
+                    view={view}
+                    showUntracked={showUntracked}
+                    selectedPath={selected?.repoId === repo.id ? selected.path : null}
+                    onOpenDiff={(entry, base) => onOpenDiff(repo.id, entry, base)}
+                    strings={strings}
+                  />
+                </div>
                 <CommitGraph
                   target={target}
                   repoId={repo.id}
                   refreshToken={refreshToken}
+                  fill={grow}
                   onOpenCommitFile={(rev, path) => onOpenCommitFile(repo.id, rev, path)}
                   strings={strings}
                 />

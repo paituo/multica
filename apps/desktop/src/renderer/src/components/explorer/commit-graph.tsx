@@ -40,6 +40,7 @@ export function CommitGraph({
   target,
   repoId = null,
   refreshToken,
+  fill = false,
   onOpenCommitFile,
   strings,
 }: {
@@ -47,6 +48,16 @@ export function CommitGraph({
   /** Repository the graph belongs to; `null` for the target root itself. */
   repoId?: string | null;
   refreshToken: number;
+  /**
+   * Take the leftover height of the source-control view instead of capping at
+   * `max-h-72`.
+   *
+   * The last repository's graph is the bottom-most thing in the sidebar, so the
+   * space under it was dead white. Growing it turns that space into more
+   * visible commits, and removes the "half-loaded panel" look without hiding
+   * anything.
+   */
+  fill?: boolean;
   onOpenCommitFile: (rev: ExplorerCommit, path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -100,12 +111,17 @@ export function CommitGraph({
   const commits = state.status === "ready" ? state.commits : [];
 
   return (
-    <div className="shrink-0 border-t border-border/60">
+    <div
+      className={[
+        "border-t border-border/60",
+        fill ? "flex min-h-0 flex-1 flex-col" : "shrink-0",
+      ].join(" ")}
+    >
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-accent/40"
+        className="flex w-full shrink-0 items-center gap-1.5 px-2 py-1 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-accent/40"
       >
         {open ? (
           <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
@@ -122,7 +138,7 @@ export function CommitGraph({
       </button>
 
       {open && (
-        <div className="max-h-72 overflow-auto pb-1">
+        <div className={fill ? "min-h-0 flex-1 overflow-auto pb-1" : "max-h-72 overflow-auto pb-1"}>
           {state.status === "loading" && (
             <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loading}</p>
           )}

@@ -95,6 +95,8 @@ export function DiffView({
   const layout = layoutPref === "split" && splitViable ? "split" : "inline";
 
   const [changeCount, setChangeCount] = useState(0);
+  /** Which change the caret is in; -1 when there is none (or before any jump). */
+  const [changeIndex, setChangeIndex] = useState(-1);
 
   const renderable = pair.problem === null;
   useCtrlWheelZoom(hostRef, zoomCode, renderable);
@@ -188,29 +190,55 @@ export function DiffView({
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
-    const sync = () => setChangeCount(editor.getLineChanges()?.length ?? 0);
+    const sync = () => {
+      const changes = editor.getLineChanges();
+      setChangeCount(changes?.length ?? 0);
+      setChangeIndex(changeUnderCaret(editor, changes));
+    };
     sync();
-    const subscription = editor.onDidUpdateDiff(sync);
-    return () => subscription.dispose();
+    const diffSubscription = editor.onDidUpdateDiff(sync);
+    // The caret moves without the diff changing (a click, or `goToDiff`), and
+    // the "3 / 12" counter has to follow it.
+    const cursorSubscription = editor
+      .getModifiedEditor()
+      .onDidChangeCursorPosition(() => setChangeIndex(changeUnderCaret(editor, editor.getLineChanges())));
+    return () => {
+      diffSubscription.dispose();
+      cursorSubscription.dispose();
+    };
   }, [pair, renderable]);
 
   const goToDiff = useCallback((direction: "next" | "previous") => {
-    editorRef.current?.goToDiff(direction);
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.goToDiff(direction);
+    setChangeIndex(changeUnderCaret(editor, editor.getLineChanges()));
   }, []);
 
-  // F7 / Shift+F7 is VS Code's next/previous change. This is its own
-  // BrowserWindow, so there is no clash with the main app's shortcuts.
+  // F7 / Shift+F7 is VS Code's next/previous change; Alt+↑/↓ is what most
+  // editors also accept for the same pair. This is its own BrowserWindow, so
+  // there is no clash with the main app's shortcuts.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "F7") return;
       const target = event.target as HTMLElement | null;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
       if (target?.isContentEditable) return;
-      event.preventDefault();
-      goToDiff(event.shiftKey ? "previous" : "next");
+
+      if (event.key === "F7") {
+        event.preventDefault();
+        goToDiff(event.shiftKey ? "previous" : "next");
+        return;
+      }
+      if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        // Alt+↑/↓ is also the browser's "move line" in Monaco, so the event has
+        // to be stopped before the editor sees it — hence the capture phase.
+        event.preventDefault();
+        event.stopPropagation();
+        goToDiff(event.key === "ArrowUp" ? "previous" : "next");
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [goToDiff]);
 
   // --- render --------------------------------------------------------------
@@ -234,29 +262,39 @@ export function DiffView({
         strings={strings}
         layoutToggle={{ layout, splitViable }}
         leading={
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => goToDiff("previous")}
-              disabled={changeCount < 2}
-              title={strings.previousChange}
-              aria-label={strings.previousChange}
-              className="rounded p-1 hover:bg-accent disabled:pointer-events-none disabled:opacity-40"
-            >
-              <ChevronUp className="size-3" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => goToDiff("next")}
-              disabled={changeCount < 2}
-              title={strings.nextChange}
-              aria-label={strings.nextChange}
-              className="rounded p-1 hover:bg-accent disabled:pointer-events-none disabled:opacity-40"
-            >
-              <ChevronDown className="size-3" aria-hidden="true" />
-            </button>
-            <span className="ml-1 tabular-nums" aria-live="polite">
-              {changeCount} {strings.changesUnit}
+          <div className="flex items-center gap-1">
+            <div className="flex items-center rounded-md border border-border/70 bg-background">
+              <button
+                type="button"
+                onClick={() => goToDiff("previous")}
+                disabled={changeCount === 0}
+                title={strings.previousChange}
+                aria-label={strings.previousChange}
+                className="rounded-l-[5px] p-1 text-foreground/80 hover:bg-accent disabled:pointer-events-none disabled:opacity-35"
+              >
+                <ChevronUp className="size-3.5" aria-hidden="true" />
+              </button>
+              <span className="h-4 w-px bg-border/70" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => goToDiff("next")}
+                disabled={changeCount === 0}
+                title={strings.nextChange}
+                aria-label={strings.nextChange}
+                className="rounded-r-[5px] p-1 text-foreground/80 hover:bg-accent disabled:pointer-events-none disabled:opacity-35"
+              >
+                <ChevronDown className="size-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            {/*
+             * "第 3 / 12 处" instead of a bare count: the toolbar is the only
+             * place that says where in the file the reader is, and "12 处变更"
+             * alone answered "how many" but not "which one".
+             */}
+            <span className="tabular-nums text-foreground/80" aria-live="polite">
+              {changeCount === 0
+                ? `0 ${strings.changesUnit}`
+                : `${Math.max(1, changeIndex + 1)} / ${changeCount} ${strings.changesUnit}`}
             </span>
           </div>
         }
@@ -310,4 +348,29 @@ export function DiffView({
 function baseName(path: string): string {
   const index = path.lastIndexOf("/");
   return index >= 0 ? path.slice(index + 1) : path;
+}
+
+/**
+ * Index of the change block the caret sits in.
+ *
+ * Monaco exposes the blocks (`getLineChanges`) and the caret, but not "which
+ * block am I in" — `goToDiff` returns nothing. The comparison is on the
+ * modified side because that is where the caret lives in both layouts. A caret
+ * between two blocks reports the block above it, which is what makes the
+ * counter read "3 / 12" after jumping to the third.
+ */
+function changeUnderCaret(
+  editor: monaco.editor.IStandaloneDiffEditor,
+  changes: readonly monaco.editor.ILineChange[] | null,
+): number {
+  if (!changes || changes.length === 0) return -1;
+  const line = editor.getModifiedEditor().getPosition()?.lineNumber ?? 1;
+  for (let index = 0; index < changes.length; index += 1) {
+    const change = changes[index];
+    if (!change) continue;
+    const start = change.modifiedStartLineNumber;
+    const end = change.modifiedEndLineNumber || start;
+    if (line <= end) return index;
+  }
+  return changes.length - 1;
 }

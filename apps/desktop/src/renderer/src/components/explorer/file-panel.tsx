@@ -266,8 +266,13 @@ export function RepoFileSection({
         strings={strings}
       />
       {truncated && (
-        <p className="shrink-0 border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-          {strings.truncated}
+        // The count is the useful half: "truncated" alone leaves the reader
+        // wondering whether it is 10 files or 10 000.
+        <p
+          className="shrink-0 border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground"
+          title={`${strings.truncated} · ${files.length}`}
+        >
+          {strings.truncated} · {files.length}
         </p>
       )}
     </>
