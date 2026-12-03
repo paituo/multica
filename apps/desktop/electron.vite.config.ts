@@ -40,9 +40,29 @@ export default defineConfig({
       ],
       dedupe: ["react", "react-dom", "@tanstack/react-query"],
     },
-    // `monaco-editor` is an alias for `@codingame/monaco-vscode-editor-api`,
-    // whose service graph is initialised once at runtime and cannot be
-    // pre-bundled without duplicating the API singleton.
-    optimizeDeps: { exclude: ["monaco-editor"] },
+    /**
+     * The whole Monaco / VS Code stack has to live in ONE module graph.
+     *
+     * `monaco-editor` is an alias for `@codingame/monaco-vscode-editor-api`,
+     * which reaches back into `@codingame/monaco-vscode-api`'s
+     * `vscode/src/vs/**` sources for the editor kernel. Pre-bundling splits
+     * that: the override packages and `monaco-languageclient` end up in
+     * `node_modules/.vite/deps/*`, while every deep `vscode/src/vs/**`
+     * specifier is served straight from disk. The two graphs each get their
+     * own copy of `standaloneServices.js` and its service registry, so the
+     * overrides registered by `initialize()` land on one instance while
+     * `monaco.editor.create()` reads the other — which is still holding the
+     * placeholder `MarkdownRendererService` from `missing-services.js` and
+     * throws "Unsupported: MarkdownRendererService.setDefaultCodeBlockRenderer
+     * is not supported" on the first file that is opened.
+     *
+     * Listing `monaco-editor` here moves it onto the pre-bundled side, where
+     * the API singleton is shared with the overrides and the language client.
+     */
+    optimizeDeps: {
+      // The worker is imported with a `?worker` query, which the scanner skips,
+      // so only the editor kernel itself is added to the pre-bundle.
+      include: ["monaco-editor"],
+    },
   },
 });
