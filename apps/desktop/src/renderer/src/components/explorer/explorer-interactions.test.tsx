@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExplorerFileEntry } from "../../../../shared/explorer-api";
-import { ChangeList } from "./change-list";
+import type { ExplorerFileEntry, ExplorerRepoEntry } from "../../../../shared/explorer-api";
+import { ChangesPanel } from "./changes-panel";
 import { FileTree } from "./file-tree";
 import { EXPLORER_STRINGS } from "./strings";
 
@@ -31,7 +31,26 @@ const unstaged = entry("src/edited.ts", " ", "M");
 const both = entry("src/both.ts", "M", "M");
 const untracked = entry("notes/new.md", "?", "?");
 
+/**
+ * The repository the panel lists. `root` is what the main process mints for a
+ * directory that is itself a checkout; a task directory with the checkout one
+ * level down gets one row per child instead, and the panel renders each of them
+ * as its own section.
+ */
+const repo: ExplorerRepoEntry = {
+  id: "root",
+  label: "worktree",
+  path: "/worktree/MUL-1",
+  relativePath: "",
+  isRoot: true,
+  isRepo: true,
+  branch: "main",
+  pending: 4,
+  initialized: true,
+};
+
 const gitStatus = vi.fn();
+const gitLog = vi.fn();
 
 beforeEach(() => {
   gitStatus.mockReset();
@@ -42,26 +61,32 @@ beforeEach(() => {
     base: "abc1234",
     baseStrategy: "head",
   });
-  // Only the one channel this pane touches; the rest of the bridge is unused.
-  vi.stubGlobal("desktopAPI", { explorer: { gitStatus } });
+  gitLog.mockReset();
+  gitLog.mockResolvedValue({ ok: true, commits: [], branch: "main", truncated: false });
+  // Only the channels this pane touches; the rest of the bridge is unused.
+  vi.stubGlobal("desktopAPI", { explorer: { gitStatus, gitLog } });
 });
 
-function renderChangeList(onOpenDiff = vi.fn(), selectedPath: string | null = null) {
+function renderChangesPanel(onOpenDiff = vi.fn(), selectedPath: string | null = null) {
   render(
-    <ChangeList
+    <ChangesPanel
       target="worktree"
+      repos={[repo]}
+      pending={false}
+      error={null}
       refreshToken={0}
-      selectedPath={selectedPath}
+      selected={selectedPath ? { repoId: repo.id, path: selectedPath } : null}
       onOpenDiff={onOpenDiff}
+      onOpenCommitFile={vi.fn()}
       strings={strings}
     />,
   );
   return onOpenDiff;
 }
 
-describe("ChangeList", () => {
+describe("ChangesPanel", () => {
   it("splits staged work from worktree edits, with a count per group", async () => {
-    renderChangeList();
+    renderChangesPanel();
 
     const stagedHeader = await screen.findByRole("button", { name: /staged changes/i });
     const changesHeader = screen.getByRole("button", { name: /^changes/i });
@@ -72,21 +97,21 @@ describe("ChangeList", () => {
   });
 
   it("abbreviates an untracked file to U", async () => {
-    renderChangeList();
+    renderChangesPanel();
     const row = await screen.findByTitle(/notes\/new\.md/);
     expect(within(row).getByText("U")).toBeInTheDocument();
   });
 
   it("opens the diff of the row that was clicked, with the base it was listed against", async () => {
-    const onOpenDiff = renderChangeList();
+    const onOpenDiff = renderChangesPanel();
     // `both.ts` is listed twice, once per group; either row opens the same diff.
     const rows = await screen.findAllByTitle("src/both.ts");
     fireEvent.click(rows[0]);
-    expect(onOpenDiff).toHaveBeenCalledWith(expect.objectContaining({ path: "src/both.ts" }), "abc1234");
+    expect(onOpenDiff).toHaveBeenCalledWith("root", expect.objectContaining({ path: "src/both.ts" }), "abc1234");
   });
 
   it("hides a group's rows when its header is collapsed", async () => {
-    renderChangeList();
+    renderChangesPanel();
     const header = await screen.findByRole("button", { name: /staged changes/i });
     expect(screen.getByTitle("src/staged.ts")).toBeInTheDocument();
 
@@ -97,7 +122,7 @@ describe("ChangeList", () => {
   });
 
   it("filters both groups and re-counts them", async () => {
-    renderChangeList();
+    renderChangesPanel();
     const input = await screen.findByRole("textbox", { name: strings.filterChanges });
     fireEvent.change(input, { target: { value: "BOTH" } });
 
@@ -108,7 +133,7 @@ describe("ChangeList", () => {
   });
 
   it("says so when the filter matches nothing, rather than claiming a clean tree", async () => {
-    renderChangeList();
+    renderChangesPanel();
     const input = await screen.findByRole("textbox", { name: strings.filterChanges });
     fireEvent.change(input, { target: { value: "no-such-file" } });
 
@@ -117,7 +142,7 @@ describe("ChangeList", () => {
   });
 
   it("drops untracked files when the eye is switched off", async () => {
-    renderChangeList();
+    renderChangesPanel();
     expect(await screen.findByTitle(/notes\/new\.md/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: strings.showUntracked }));
@@ -127,7 +152,7 @@ describe("ChangeList", () => {
   });
 
   it("keeps the open diff's row highlighted, and only that row", async () => {
-    renderChangeList(vi.fn(), "src/edited.ts");
+    renderChangesPanel(vi.fn(), "src/edited.ts");
 
     expect(await screen.findByTitle("src/edited.ts")).toHaveAttribute("aria-current", "true");
     // Every other row — including the same file listed in the other group —

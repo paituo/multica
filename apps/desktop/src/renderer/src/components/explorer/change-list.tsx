@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Eye, EyeOff, Folder, List, ListTree } from "@multica/ui/icons";
+import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Folder } from "@multica/ui/icons";
 import type {
   ExplorerChangeSet,
   ExplorerFileEntry,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
-import { useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
-import { FilterInput } from "./filter-input";
 import { statusBadgeClass, statusLetter } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
 
@@ -343,32 +341,46 @@ function TreeRows({
 
 // --- container ------------------------------------------------------------
 
+/**
+ * One repository's uncommitted work.
+ *
+ * The repository comes in as `repoId` because a task directory can hold several
+ * checkouts (the daemon puts one at `workdir/<repo>`); the panel lists a
+ * `ChangeList` per repository, each under its own collapsible header, the way
+ * VS Code's source-control view does. The filter and the view switches are
+ * panel-level — one set of controls for every repository — so this component
+ * only renders the groups.
+ */
 export function ChangeList({
   target,
+  repoId = null,
   refreshToken,
   selectedPath = null,
+  filter = "",
+  view = "list",
+  showUntracked = true,
   onOpenDiff,
   strings,
 }: {
   target: ExplorerTarget;
+  /** Repository under the target the list belongs to; `null` for the root. */
+  repoId?: string | null;
   refreshToken: number;
   /** Path whose diff is the active tab; that row stays highlighted. */
   selectedPath?: string | null;
+  filter?: string;
+  view?: "list" | "tree";
+  showUntracked?: boolean;
   onOpenDiff: (entry: ExplorerFileEntry, base: string | null) => void;
   strings: ExplorerStrings;
 }) {
   const [state, setState] = useState<ListState>({ status: "loading" });
-  const view = useExplorerViewPrefs((pref) => pref.changesView);
-  const setChangesView = useExplorerViewPrefs((pref) => pref.setChangesView);
-  const showUntracked = useExplorerViewPrefs((pref) => pref.showUntracked);
-  const toggleShowUntracked = useExplorerViewPrefs((pref) => pref.toggleShowUntracked);
-  const [filter, setFilter] = useState("");
 
   useEffect(() => {
     let cancelled = false;
     setState({ status: "loading" });
 
-    void window.desktopAPI.explorer.gitStatus(target).then((result) => {
+    void window.desktopAPI.explorer.gitStatus(target, { repoId }).then((result) => {
       if (cancelled) return;
       if (!result.ok) {
         setState({
@@ -383,7 +395,7 @@ export function ChangeList({
     return () => {
       cancelled = true;
     };
-  }, [target, refreshToken, strings]);
+  }, [target, repoId, refreshToken, strings]);
 
   const allEntries = useMemo(
     () => (state.status === "ready" ? state.changes.entries : []),
@@ -423,53 +435,30 @@ export function ChangeList({
   );
 
   if (state.status === "loading") {
-    return <p className="px-3 py-4 text-body text-muted-foreground">{strings.loading}</p>;
+    return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loading}</p>;
   }
 
   if (state.status === "error") {
-    return <p className="px-3 py-4 text-body text-muted-foreground">{state.message}</p>;
+    return <p className="px-3 py-2 text-[11px] text-muted-foreground">{state.message}</p>;
   }
 
   // Two distinct empty states: nothing changed at all, versus everything being
   // filtered out. Showing "no uncommitted changes" while a filter is active
   // would read as if the working tree were clean.
   if (allEntries.length === 0) {
-    return (
-      <>
-        <ChangeToolbar
-          count={0}
-          totals={{ additions: 0, deletions: 0 }}
-          strings={strings}
-          view={view}
-          onViewChange={setChangesView}
-          showUntracked={showUntracked}
-          onToggleUntracked={toggleShowUntracked}
-        />
-        <p className="px-3 py-4 text-body text-muted-foreground">{strings.noChanges}</p>
-      </>
-    );
+    return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.noChanges}</p>;
   }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <ChangeToolbar
-        count={entries.length}
-        totals={totals}
-        strings={strings}
-        view={view}
-        onViewChange={setChangesView}
-        showUntracked={showUntracked}
-        onToggleUntracked={toggleShowUntracked}
-      />
-      <FilterInput
-        value={filter}
-        onChange={setFilter}
-        label={strings.filterChanges}
-        placeholder={strings.filterChangesPlaceholder}
-        clearLabel={strings.clearFilter}
-      />
+      <div className="flex items-center gap-2 px-3 pb-1 text-[11px] text-muted-foreground">
+        <span className="tabular-nums">
+          {entries.length} {strings.filesChanged}
+        </span>
+        <DiffStat additions={totals.additions} deletions={totals.deletions} />
+      </div>
       {entries.length === 0 ? (
-        <p className="px-3 py-4 text-body text-muted-foreground">{strings.filterNoMatch}</p>
+        <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.filterNoMatch}</p>
       ) : (
         <div className="min-h-0 flex-1 overflow-auto py-1">
           {groups.map((group) => (
@@ -575,105 +564,3 @@ function ChangeGroupSection({
   );
 }
 
-/**
- * The counters row above the change list: file count and diffstat on the left,
- * the untracked toggle and the list/tree switch on the right.
- *
- * Kept as its own component because the empty state needs it too — a reader
- * with untracked files hidden must still be able to find the switch that
- * brought them there.
- */
-function ChangeToolbar({
-  count,
-  totals,
-  strings,
-  view,
-  onViewChange,
-  showUntracked,
-  onToggleUntracked,
-}: {
-  count: number;
-  totals: { additions: number; deletions: number };
-  strings: ExplorerStrings;
-  view: "list" | "tree";
-  onViewChange: (view: "list" | "tree") => void;
-  showUntracked: boolean;
-  onToggleUntracked: () => void;
-}) {
-  return (
-    <div className="flex items-center gap-2 px-2 pb-1 text-[11px] text-muted-foreground">
-      <span className="tabular-nums">
-        {count} {strings.filesChanged}
-      </span>
-      <DiffStat additions={totals.additions} deletions={totals.deletions} />
-      <div className="ml-auto flex items-center gap-0.5">
-        {/* VS Code hides this in the view's "…" menu; it is a first-class
-            control here because untracked build output is what makes a change
-            set unreadable. */}
-        <button
-          type="button"
-          onClick={onToggleUntracked}
-          aria-pressed={showUntracked}
-          aria-label={strings.showUntracked}
-          title={strings.showUntracked}
-          className={[
-            "rounded p-1 transition-colors",
-            showUntracked
-              ? "text-foreground"
-              : "text-muted-foreground hover:text-foreground",
-          ].join(" ")}
-        >
-          {showUntracked ? (
-            <Eye className="size-3" aria-hidden="true" />
-          ) : (
-            <EyeOff className="size-3" aria-hidden="true" />
-          )}
-        </button>
-        <div className="flex items-center rounded-md bg-muted/50 p-0.5">
-          <ViewModeButton
-            active={view === "list"}
-            label={strings.viewAsList}
-            onClick={() => onViewChange("list")}
-          >
-            <List className="size-3" aria-hidden="true" />
-          </ViewModeButton>
-          <ViewModeButton
-            active={view === "tree"}
-            label={strings.viewAsTree}
-            onClick={() => onViewChange("tree")}
-          >
-            <ListTree className="size-3" aria-hidden="true" />
-          </ViewModeButton>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function ViewModeButton({
-  active,
-  label,
-  onClick,
-  children,
-}: {
-  active: boolean;
-  label: string;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={label}
-      aria-label={label}
-      aria-pressed={active}
-      className={[
-        "rounded p-1 transition-colors",
-        active ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-      ].join(" ")}
-    >
-      {children}
-    </button>
-  );
-}

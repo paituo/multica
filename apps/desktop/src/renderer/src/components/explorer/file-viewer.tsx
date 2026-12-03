@@ -55,12 +55,15 @@ const PRERENDER_MAX_CHARS = 200_000;
  */
 export function FileViewer({
   target,
+  repoId = null,
   path,
   refreshToken,
   visible,
   strings,
 }: {
   target: ExplorerTarget;
+  /** Repository the file lives in; `null` for the target root itself. */
+  repoId?: string | null;
   path: string;
   refreshToken: number;
   /**
@@ -170,7 +173,7 @@ export function FileViewer({
     // until the new text arrives, and its scroll position survives the swap.
     setState((previous) => (previous.status === "text" ? previous : { status: "loading" }));
 
-    void window.desktopAPI.explorer.readFile(target, path).then((result) => {
+    void window.desktopAPI.explorer.readFile(target, path, { repoId }).then((result) => {
       if (cancelled) return;
       if (!result.ok) {
         setState({
@@ -193,7 +196,7 @@ export function FileViewer({
     return () => {
       cancelled = true;
     };
-  }, [target, path, refreshToken, strings, media]);
+  }, [target, repoId, path, refreshToken, strings, media]);
 
   useMonacoTheme();
   useCtrlWheelZoom(hostRef, zoomCode, hasText && !previewing);
@@ -316,7 +319,7 @@ export function FileViewer({
   // Images, PDFs and media own their whole tab: no source to show, and Monaco's
   // toolbar (font size, wrap) means nothing to them.
   if (media) {
-    return <FileStage target={target} path={path} surface={surface} text={null} strings={strings} />;
+    return <FileStage target={target} repoId={repoId} path={path} surface={surface} text={null} strings={strings} />;
   }
 
   if (state.status === "loading" || state.status === "note" || state.status === "error") {
@@ -396,6 +399,7 @@ export function FileViewer({
             <div className="h-full min-h-0" data-file-host="stage">
               <FileStage
                 target={target}
+                repoId={repoId}
                 path={path}
                 surface={surface}
                 text={state.text}

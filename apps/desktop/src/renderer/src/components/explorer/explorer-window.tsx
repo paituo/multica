@@ -10,8 +10,6 @@ import {
 import {
   FileText,
   GitBranch,
-  ListChevronsDownUp,
-  ListChevronsUpDown,
   ListEnd,
   ListX,
   RefreshCw,
@@ -30,6 +28,7 @@ import type {
   ExplorerCommit,
   ExplorerFileEntry,
   ExplorerFilePair,
+  ExplorerRepoEntry,
   ExplorerRootInfo,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
@@ -43,15 +42,11 @@ import {
   type ExplorerTab,
 } from "@/stores/explorer-tabs";
 import { useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
-import { ChangeList } from "./change-list";
-import { CommitGraph } from "./commit-graph";
+import { ChangesPanel } from "./changes-panel";
 import { DiffView } from "./diff-view";
-import { FileTree, parentDirectories } from "./file-tree";
+import { FilePanel } from "./file-panel";
 import { FileViewer } from "./file-viewer";
-import { FilterInput } from "./filter-input";
-import { RepoList } from "./repo-list";
 import { SidebarResizer } from "./sidebar-resizer";
-import type { FileStatusDecoration } from "./status-badge";
 import { useExplorerStrings, type ExplorerStrings } from "./strings";
 import { FileTimeline } from "./timeline";
 import { IssueWindow } from "../issue-window";
@@ -178,6 +173,14 @@ function ExplorerBody({
   const [mountedPanels, setMountedPanels] = useState<PanelMode[]>(["files"]);
   const [rootInfo, setRootInfo] = useState<ExplorerRootInfo | null>(null);
   const [rootError, setRootError] = useState<string | null>(null);
+  /**
+   * The repositories under the active target, read once per refresh and shared
+   * by both panels: the file tree needs them to know what it is listing, and
+   * the source-control view needs one section per repository.
+   */
+  const [repos, setRepos] = useState<ExplorerRepoEntry[] | null>(null);
+  const [reposError, setReposError] = useState<string | null>(null);
+  const [reposPending, setReposPending] = useState(true);
   const [refreshToken, setRefreshToken] = useState(0);
   const initialized = useRef(false);
 
@@ -273,20 +276,46 @@ function ExplorerBody({
 
   const target: ExplorerTarget = rootInfo?.defaultTarget ?? "worktree";
 
+  useEffect(() => {
+    let cancelled = false;
+    setReposPending(true);
+    void window.desktopAPI.explorer.repos(target).then((result) => {
+      if (cancelled) return;
+      setReposPending(false);
+      if (!result.ok) {
+        setRepos([]);
+        setReposError(result.reason === "no-git" ? strings.noGit : strings.loadFailed);
+        return;
+      }
+      setReposError(null);
+      setRepos(result.repos);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [target, refreshToken, strings]);
+
   const openFile = useCallback(
-    (path: string) => {
-      openTab({ id: explorerTabId("file", path), kind: "file", title: path, path });
+    (repoId: string, path: string) => {
+      openTab({
+        id: explorerTabId("file", path, repoId),
+        kind: "file",
+        title: path,
+        path,
+        repoId,
+      });
     },
     [openTab],
   );
 
   const openDiff = useCallback(
-    (entry: ExplorerFileEntry, base: string | null) => {
+    (repoId: string, entry: ExplorerFileEntry, base: string | null) => {
       openTab({
-        id: explorerTabId("diff", entry.path),
+        id: explorerTabId("diff", entry.path, repoId),
         kind: "diff",
         title: entry.path,
         path: base ? `${entry.path}\u0000${base}` : entry.path,
+        repoId,
       });
     },
     [openTab],
@@ -298,12 +327,13 @@ function ExplorerBody({
    * kind's NUL convention for "path plus the thing to compare against".
    */
   const openCommitDiff = useCallback(
-    (rev: ExplorerCommit, path: string) => {
+    (repoId: string | null, rev: ExplorerCommit, path: string) => {
       openTab({
-        id: explorerTabId("commit", `${path}\u0000${rev.hash}`),
+        id: explorerTabId("commit", `${path}\u0000${rev.hash}`, repoId),
         kind: "commit",
         title: `${baseName(path)} · ${rev.shortHash}`,
         path: `${path}\u0000${rev.hash}`,
+        repoId,
       });
     },
     [openTab],
@@ -317,11 +347,12 @@ function ExplorerBody({
    *
    * Both diff tab kinds pack extra state after a NUL (`path\0base`,
    * `path\0rev`), so the path has to be split back off before it can be
-   * compared with a `ExplorerFileEntry.path`.
+   * compared with a `ExplorerFileEntry.path`. The repository comes along too:
+   * the same relative path can be listed in two sections.
    */
-  const activeChangePath =
-    activeTab && (activeTab.kind === "diff" || activeTab.kind === "commit")
-      ? (activeTab.path ?? "").split("\u0000")[0]
+  const activeChange =
+    activeTab && (activeTab.kind === "diff" || activeTab.kind === "commit") && activeTab.repoId
+      ? { repoId: activeTab.repoId, path: (activeTab.path ?? "").split("\u0000")[0] ?? "" }
       : null;
 
   /** The file tab whose history the sidebar timeline shows, if any. */
@@ -376,10 +407,17 @@ function ExplorerBody({
                   >
                     {mountedPanels.includes("files") && (
                       <>
-                        <ExplorerFileList
+                        <FilePanel
                           target={target}
+                          repos={repos}
+                          pending={reposPending}
+                          error={reposError}
                           refreshToken={refreshToken}
-                          selectedPath={activeTab?.kind === "file" ? (activeTab.path ?? null) : null}
+                          selected={
+                            activeTab?.kind === "file"
+                              ? { repoId: activeTab.repoId ?? null, path: activeTab.path ?? "" }
+                              : null
+                          }
                           onOpen={openFile}
                           strings={strings}
                         />
@@ -392,9 +430,12 @@ function ExplorerBody({
                         {activeFileTab && (
                           <FileTimeline
                             target={target}
+                            repoId={activeFileTab.repoId ?? null}
                             path={activeFileTab.path ?? ""}
                             refreshToken={refreshToken}
-                            onOpenCommit={(rev) => openCommitDiff(rev, activeFileTab.path ?? "")}
+                            onOpenCommit={(rev) =>
+                              openCommitDiff(activeFileTab.repoId ?? null, rev, activeFileTab.path ?? "")
+                            }
                             strings={strings}
                           />
                         )}
@@ -406,24 +447,20 @@ function ExplorerBody({
                     data-explorer-panel="changes"
                   >
                     {mountedPanels.includes("changes") && (
-                      <>
-                        {/* Same vertical order as VS Code's Source Control view:
-                            repositories, then the change set, then the graph. */}
-                        <RepoList target={target} refreshToken={refreshToken} strings={strings} />
-                        <ChangeList
-                          target={target}
-                          refreshToken={refreshToken}
-                          selectedPath={activeChangePath}
-                          onOpenDiff={openDiff}
-                          strings={strings}
-                        />
-                        <CommitGraph
-                          target={target}
-                          refreshToken={refreshToken}
-                          onOpenCommitFile={openCommitDiff}
-                          strings={strings}
-                        />
-                      </>
+                      // One collapsible section per repository, in the same
+                      // vertical order as VS Code's Source Control view:
+                      // repository header, change set, graph.
+                      <ChangesPanel
+                        target={target}
+                        repos={repos}
+                        pending={reposPending}
+                        error={reposError}
+                        refreshToken={refreshToken}
+                        selected={activeChange}
+                        onOpenDiff={openDiff}
+                        onOpenCommitFile={openCommitDiff}
+                        strings={strings}
+                      />
                     )}
                   </div>
                 </>
@@ -509,6 +546,7 @@ function ExplorerTabPane({
       ) : tab.kind === "file" ? (
         <FileViewer
           target={target}
+          repoId={tab.repoId ?? null}
           path={tab.path ?? ""}
           refreshToken={token}
           visible={visible}
@@ -517,6 +555,7 @@ function ExplorerTabPane({
       ) : tab.kind === "commit" ? (
         <CommitDiffPane
           target={target}
+          repoId={tab.repoId ?? null}
           path={tab.path ?? ""}
           refreshToken={token}
           visible={visible}
@@ -525,6 +564,7 @@ function ExplorerTabPane({
       ) : (
         <DiffPane
           target={target}
+          repoId={tab.repoId ?? null}
           path={tab.path ?? ""}
           refreshToken={token}
           visible={visible}
@@ -565,150 +605,16 @@ function TaskPane({ context }: { context: ExplorerWindowContext }) {
   );
 }
 
-/**
- * The file panel: filter, collapse-all, the tree, and the truncation notice.
- *
- * Exported so the pane can be mounted on its own (component tests and the
- * visual harness), which is otherwise awkward: everything around it wants an
- * authenticated window and a live worktree.
- */
-export function ExplorerFileList({
-  target,
-  refreshToken,
-  selectedPath,
-  onOpen,
-  strings,
-}: {
-  target: ExplorerTarget;
-  refreshToken: number;
-  /** Path of the file in the active tab, highlighted in the tree. */
-  selectedPath: string | null;
-  onOpen: (path: string) => void;
-  strings: ExplorerStrings;
-}) {
-  const [files, setFiles] = useState<string[] | null>(null);
-  const [decorations, setDecorations] = useState<ReadonlyMap<string, FileStatusDecoration>>(new Map());
-  const [failed, setFailed] = useState(false);
-  const [truncated, setTruncated] = useState(false);
-  const [filter, setFilter] = useState("");
-  // Collapsed by default: a 5,000-entry repo would otherwise mount 5,000 rows.
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-
-  useEffect(() => {
-    let cancelled = false;
-    setFailed(false);
-    // Status is a second, independent request: a directory git cannot read
-    // (no repository, no binary) still has files worth listing.
-    void Promise.all([
-      window.desktopAPI.explorer.listFiles(target),
-      window.desktopAPI.explorer.gitStatus(target),
-    ]).then(([result, status]) => {
-      if (cancelled) return;
-      if (!result.ok) {
-        setFailed(true);
-        setFiles([]);
-        return;
-      }
-      setFiles(result.files);
-      setTruncated(result.truncated);
-
-      const next = new Map<string, FileStatusDecoration>();
-      if (status.ok) {
-        for (const entry of status.entries) {
-          next.set(entry.path, { status: entry.status, untracked: Boolean(entry.untracked) });
-        }
-      }
-      setDecorations(next);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [target, refreshToken]);
-
-  const toggle = (path: string) => {
-    setExpanded((previous) => {
-      const next = new Set(previous);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  };
-
-  if (failed) return <p className="px-3 py-4 text-body text-muted-foreground">{strings.loadFailed}</p>;
-  if (files === null) return <p className="px-3 py-4 text-body text-muted-foreground">{strings.loading}</p>;
-  // The IPC caps the listing; saying so beats a tree that silently stops.
-  return (
-    <>
-      <div className="flex items-center gap-0.5 pr-2">
-        <div className="min-w-0 flex-1">
-          <FilterInput
-            value={filter}
-            onChange={setFilter}
-            label={strings.filterFiles}
-            placeholder={strings.filterFilesPlaceholder}
-            clearLabel={strings.clearFilter}
-          />
-        </div>
-        {/* VS Code's explorer title bar has these two next to the filter. */}
-        <TreeActionButton
-          label={strings.expandAll}
-          onClick={() => setExpanded(parentDirectories(files))}
-        >
-          <ListChevronsUpDown className="size-3" aria-hidden="true" />
-        </TreeActionButton>
-        <TreeActionButton label={strings.collapseAll} onClick={() => setExpanded(new Set())}>
-          <ListChevronsDownUp className="size-3" aria-hidden="true" />
-        </TreeActionButton>
-      </div>
-      <FileTree
-        files={files}
-        selectedPath={selectedPath}
-        filter={filter}
-        expanded={expanded}
-        onToggle={toggle}
-        decorations={decorations}
-        onOpen={onOpen}
-        strings={strings}
-      />
-      {truncated && (
-        <p className="shrink-0 border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-          {strings.truncated}
-        </p>
-      )}
-    </>
-  );
-}
-
-function TreeActionButton({
-  label,
-  onClick,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      title={label}
-      className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-    >
-      {children}
-    </button>
-  );
-}
-
 function DiffPane({
   target,
+  repoId,
   path,
   refreshToken,
   visible,
   strings,
 }: {
   target: ExplorerTarget;
+  repoId: string | null;
   path: string;
   refreshToken: number;
   /** False while the tab is in the background; used only for re-layout. */
@@ -733,7 +639,7 @@ function DiffPane({
     setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
     // Two documents, not a patch: the diff editor needs the full text of both
     // sides to collapse unchanged regions and to search inside the diff.
-    void window.desktopAPI.explorer.filePair(target, filePath, { base }).then((result) => {
+    void window.desktopAPI.explorer.filePair(target, filePath, { base, repoId }).then((result) => {
       if (cancelled) return;
       if (!result.ok) {
         setState({ status: "error" });
@@ -744,7 +650,7 @@ function DiffPane({
     return () => {
       cancelled = true;
     };
-  }, [target, filePath, base, refreshToken]);
+  }, [target, repoId, filePath, base, refreshToken]);
 
   if (state.status === "loading") {
     return (
@@ -772,12 +678,14 @@ function DiffPane({
  */
 function CommitDiffPane({
   target,
+  repoId,
   path,
   refreshToken,
   visible,
   strings,
 }: {
   target: ExplorerTarget;
+  repoId: string | null;
   path: string;
   refreshToken: number;
   visible: boolean;
@@ -798,14 +706,14 @@ function CommitDiffPane({
     }
     let cancelled = false;
     setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
-    void window.desktopAPI.explorer.filePairAt(target, filePath, rev).then((result) => {
+    void window.desktopAPI.explorer.filePairAt(target, filePath, rev, { repoId }).then((result) => {
       if (cancelled) return;
       setState(result.ok ? { status: "ready", pair: result } : { status: "error" });
     });
     return () => {
       cancelled = true;
     };
-  }, [target, filePath, rev, refreshToken]);
+  }, [target, repoId, filePath, rev, refreshToken]);
 
   if (state.status === "loading") {
     return (

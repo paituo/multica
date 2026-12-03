@@ -38,11 +38,14 @@ function refClass(ref: string): string {
  */
 export function CommitGraph({
   target,
+  repoId = null,
   refreshToken,
   onOpenCommitFile,
   strings,
 }: {
   target: ExplorerTarget;
+  /** Repository the graph belongs to; `null` for the target root itself. */
+  repoId?: string | null;
   refreshToken: number;
   onOpenCommitFile: (rev: ExplorerCommit, path: string) => void;
   strings: ExplorerStrings;
@@ -57,7 +60,7 @@ export function CommitGraph({
     let cancelled = false;
     setState({ status: "loading" });
 
-    void window.desktopAPI.explorer.gitLog(target, { limit: 50 }).then((result) => {
+    void window.desktopAPI.explorer.gitLog(target, { limit: 50, repoId }).then((result) => {
       if (cancelled) return;
       if (!result.ok) {
         setState({ status: "error" });
@@ -74,7 +77,7 @@ export function CommitGraph({
     return () => {
       cancelled = true;
     };
-  }, [target, refreshToken]);
+  }, [target, repoId, refreshToken]);
 
   // Fetch the file list only for the row that is open; collapsing forgets it so
   // a refresh cannot show the previous commit's files.
@@ -85,14 +88,14 @@ export function CommitGraph({
     }
     let cancelled = false;
     setFiles({ status: "loading" });
-    void window.desktopAPI.explorer.commitFiles(target, expanded).then((result) => {
+    void window.desktopAPI.explorer.commitFiles(target, expanded, { repoId }).then((result) => {
       if (cancelled) return;
       setFiles(result.ok ? { status: "ready", files: result.files } : { status: "error" });
     });
     return () => {
       cancelled = true;
     };
-  }, [target, expanded, refreshToken]);
+  }, [target, repoId, expanded, refreshToken]);
 
   const commits = state.status === "ready" ? state.commits : [];
 

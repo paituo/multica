@@ -26,12 +26,25 @@ export type ExplorerTab = {
    * base commit.
    */
   path?: string;
+  /**
+   * Repository the path belongs to (`ExplorerRepoEntry.id`), because a task
+   * directory can hold several checkouts and the same relative path may exist
+   * in more than one. Absent — and read as the target root — for the task tab
+   * and for tabs restored from before repositories were listed.
+   */
+  repoId?: string | null;
 };
 
 export const TASK_TAB_ID = "task";
 
-export function explorerTabId(kind: "file" | "diff" | "commit", path: string): string {
-  return `${kind}:${path}`;
+export function explorerTabId(
+  kind: "file" | "diff" | "commit",
+  path: string,
+  repoId: string | null = null,
+): string {
+  // The repository is part of the identity: two checkouts under one task
+  // directory both have a `src/main.ts`, and they are not the same tab.
+  return `${kind}:${repoId ?? ""}:${path}`;
 }
 
 type ExplorerTabsState = {
@@ -114,6 +127,7 @@ function isTab(value: unknown): value is ExplorerTab {
     return false;
   }
   if (tab.kind !== "task" && typeof tab.path !== "string") return false;
+  if (tab.repoId !== undefined && tab.repoId !== null && typeof tab.repoId !== "string") return false;
   return true;
 }
 

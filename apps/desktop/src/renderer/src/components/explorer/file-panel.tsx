@@ -1,0 +1,297 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderGit2,
+  ListChevronsDownUp,
+  ListChevronsUpDown,
+} from "@multica/ui/icons";
+import type {
+  ExplorerRepoEntry,
+  ExplorerTarget,
+} from "../../../../shared/explorer-api";
+import { FileTree, parentDirectories } from "./file-tree";
+import { FilterInput } from "./filter-input";
+import type { FileStatusDecoration } from "./status-badge";
+import type { ExplorerStrings } from "./strings";
+
+/**
+ * The Files view, one section per repository.
+ *
+ * A task directory is not necessarily a repository: the daemon checks the
+ * repository out at `workdir/<repo>` and leaves `workdir` itself a plain folder.
+ * Both shapes are drawn the same way — a collapsible section per repository,
+ * like the folders of a VS Code multi-root workspace — and a directory with no
+ * repository at all still gets one section, because it still has files.
+ *
+ * The filter and the two collapse buttons are panel-level: they apply to every
+ * section at once, which is what a reader with two checkouts open expects from
+ * one search box.
+ */
+
+/** Expand-all / collapse-all, broadcast to the sections once per click. */
+type TreeCommand = { seq: number; mode: "expand" | "collapse" };
+
+export function FilePanel({
+  target,
+  repos,
+  pending,
+  error,
+  refreshToken,
+  selected,
+  onOpen,
+  strings,
+}: {
+  target: ExplorerTarget;
+  /** Null while the repository list is still being read. */
+  repos: ExplorerRepoEntry[] | null;
+  pending: boolean;
+  /** Set when the repository list itself could not be read. */
+  error: string | null;
+  refreshToken: number;
+  /**
+   * The file tab on screen. The repository is part of it: two checkouts under
+   * one task directory both have a `src/main.ts`, and only the open one may be
+   * highlighted.
+   */
+  selected: { repoId: string | null; path: string } | null;
+  onOpen: (repoId: string, path: string) => void;
+  strings: ExplorerStrings;
+}) {
+  const [filter, setFilter] = useState("");
+  const [command, setCommand] = useState<TreeCommand>({ seq: 0, mode: "expand" });
+  /** Collapsed sections, by repository id. Every section starts open. */
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+
+  const toggleSection = (id: string) => {
+    setCollapsed((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  if (error) return <p className="px-3 py-4 text-body text-muted-foreground">{error}</p>;
+  if (pending || repos === null) {
+    return <p className="px-3 py-4 text-body text-muted-foreground">{strings.loading}</p>;
+  }
+  if (repos.length === 0) {
+    return <p className="px-3 py-4 text-body text-muted-foreground">{strings.emptyTree}</p>;
+  }
+
+  // One repository needs no header: the section title would only repeat the
+  // window's own subtitle. Two or more get one each, plus the collapse toggle.
+  const showHeaders = repos.length > 1;
+
+  return (
+    <>
+      <div className="flex items-center gap-0.5 pr-2">
+        <div className="min-w-0 flex-1">
+          <FilterInput
+            value={filter}
+            onChange={setFilter}
+            label={strings.filterFiles}
+            placeholder={strings.filterFilesPlaceholder}
+            clearLabel={strings.clearFilter}
+          />
+        </div>
+        {/* VS Code's explorer title bar has these two next to the filter. */}
+        <TreeActionButton
+          label={strings.expandAll}
+          onClick={() => setCommand((previous) => ({ seq: previous.seq + 1, mode: "expand" }))}
+        >
+          <ListChevronsUpDown className="size-3" aria-hidden="true" />
+        </TreeActionButton>
+        <TreeActionButton
+          label={strings.collapseAll}
+          onClick={() => setCommand((previous) => ({ seq: previous.seq + 1, mode: "collapse" }))}
+        >
+          <ListChevronsDownUp className="size-3" aria-hidden="true" />
+        </TreeActionButton>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        {repos.map((repo) => {
+          const open = !collapsed.has(repo.id);
+          return (
+            <div key={repo.id} data-explorer-repo={repo.id}>
+              {showHeaders && (
+                <button
+                  type="button"
+                  onClick={() => toggleSection(repo.id)}
+                  aria-expanded={open}
+                  title={repo.path}
+                  className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-accent/40"
+                >
+                  {open ? (
+                    <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <FolderGit2 className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate normal-case tracking-normal text-foreground/90">
+                    {repo.label}
+                  </span>
+                  {repo.pending !== null && repo.pending > 0 && (
+                    <span className="shrink-0 rounded-full bg-primary/15 px-1.5 text-[10px] tabular-nums text-primary">
+                      {repo.pending}
+                    </span>
+                  )}
+                </button>
+              )}
+              {/* Collapsed sections keep their state and their files, exactly
+                  like the panel toggle: re-expanding must not re-run the read. */}
+              <div className={open ? "block" : "hidden"}>
+                <RepoFileSection
+                  target={target}
+                  repo={repo}
+                  filter={filter}
+                  command={command}
+                  refreshToken={refreshToken}
+                  selectedPath={selected && selected.repoId === repo.id ? selected.path : null}
+                  onOpen={(path) => onOpen(repo.id, path)}
+                  strings={strings}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+/**
+ * One repository's file tree.
+ *
+ * Exported so a section can be mounted on its own (component tests and the
+ * visual harness), which is otherwise awkward: everything around it wants an
+ * authenticated window and a live worktree.
+ */
+export function RepoFileSection({
+  target,
+  repo,
+  filter,
+  command,
+  refreshToken,
+  selectedPath,
+  onOpen,
+  strings,
+}: {
+  target: ExplorerTarget;
+  repo: ExplorerRepoEntry;
+  filter: string;
+  command: TreeCommand;
+  refreshToken: number;
+  selectedPath: string | null;
+  onOpen: (path: string) => void;
+  strings: ExplorerStrings;
+}) {
+  const [files, setFiles] = useState<string[] | null>(null);
+  const [decorations, setDecorations] = useState<ReadonlyMap<string, FileStatusDecoration>>(new Map());
+  const [failed, setFailed] = useState(false);
+  const [truncated, setTruncated] = useState(false);
+  // Collapsed by default: a 5,000-entry repo would otherwise mount 5,000 rows.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    setFailed(false);
+    // Status is a second, independent request: a directory git cannot read
+    // (no repository, no binary) still has files worth listing.
+    const status = repo.isRepo
+      ? window.desktopAPI.explorer.gitStatus(target, { repoId: repo.id })
+      : Promise.resolve({ ok: false as const, reason: "no-git" as const });
+
+    void Promise.all([window.desktopAPI.explorer.listFiles(target, { repoId: repo.id }), status]).then(
+      ([result, decorations]) => {
+        if (cancelled) return;
+        if (!result.ok) {
+          setFailed(true);
+          setFiles([]);
+          return;
+        }
+        setFiles(result.files);
+        setTruncated(result.truncated);
+
+        const next = new Map<string, FileStatusDecoration>();
+        if (decorations.ok) {
+          for (const entry of decorations.entries) {
+            next.set(entry.path, { status: entry.status, untracked: Boolean(entry.untracked) });
+          }
+        }
+        setDecorations(next);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [target, repo.id, repo.isRepo, refreshToken]);
+
+  /**
+   * Expand-all / collapse-all arrive as a broadcast from the panel, because
+   * only the section knows which directories it has. The last sequence number
+   * seen is remembered so a late-arriving file list does not replay a command
+   * that was already applied.
+   */
+  const appliedSeq = useRef(0);
+  useEffect(() => {
+    if (command.seq === appliedSeq.current) return;
+    appliedSeq.current = command.seq;
+    setExpanded(command.mode === "expand" && files ? parentDirectories(files) : new Set());
+  }, [command, files]);
+
+  const toggle = (path: string) => {
+    setExpanded((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  if (failed) return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loadFailed}</p>;
+  if (files === null) return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loading}</p>;
+
+  return (
+    <>
+      <FileTree
+        files={files}
+        selectedPath={selectedPath}
+        filter={filter}
+        expanded={expanded}
+        onToggle={toggle}
+        decorations={decorations}
+        onOpen={onOpen}
+        strings={strings}
+      />
+      {truncated && (
+        <p className="shrink-0 border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">
+          {strings.truncated}
+        </p>
+      )}
+    </>
+  );
+}
+
+function TreeActionButton({
+  label,
+  onClick,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+    >
+      {children}
+    </button>
+  );
+}

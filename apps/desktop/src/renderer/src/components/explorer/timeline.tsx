@@ -23,12 +23,15 @@ type TimelineState =
  */
 export function FileTimeline({
   target,
+  repoId = null,
   path,
   refreshToken,
   onOpenCommit,
   strings,
 }: {
   target: ExplorerTarget;
+  /** Repository the file lives in; `null` for the target root itself. */
+  repoId?: string | null;
   path: string;
   refreshToken: number;
   onOpenCommit: (rev: ExplorerCommit) => void;
@@ -43,7 +46,7 @@ export function FileTimeline({
     setState({ status: "loading" });
 
     void window.desktopAPI.explorer
-      .fileHistory(target, path, { limit: 30 })
+      .fileHistory(target, path, { limit: 30, repoId })
       .then((result) => {
         if (cancelled) return;
         if (!result.ok) {
@@ -56,7 +59,7 @@ export function FileTimeline({
     return () => {
       cancelled = true;
     };
-  }, [target, path, refreshToken]);
+  }, [target, repoId, path, refreshToken]);
 
   const count = state.status === "ready" ? state.revisions.length : 0;
 

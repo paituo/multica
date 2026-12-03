@@ -107,7 +107,24 @@ beforeEach(() => {
   });
   listFiles.mockResolvedValue({ ok: true, files: ["a.ts", "b.ts", "src/c.ts"], truncated: false });
   gitStatus.mockResolvedValue({ ok: true, entries: [], truncated: false, base: null, baseStrategy: "head" });
-  repos.mockResolvedValue({ ok: true, repos: [] });
+  // One repository at the root, which is the shape of a task whose worktree is
+  // its own checkout. The panels list one section for it.
+  repos.mockResolvedValue({
+    ok: true,
+    repos: [
+      {
+        id: "root",
+        label: "MUL-1",
+        path: "/worktree/MUL-1",
+        relativePath: "",
+        isRoot: true,
+        isRepo: true,
+        branch: "main",
+        pending: 0,
+        initialized: true,
+      },
+    ],
+  });
   gitLog.mockResolvedValue({ ok: true, commits: [], branch: "main", truncated: false });
   fileHistory.mockResolvedValue({ ok: true, revisions: [], truncated: false });
   filePair.mockResolvedValue({

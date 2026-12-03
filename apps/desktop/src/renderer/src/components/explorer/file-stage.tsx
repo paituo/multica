@@ -27,12 +27,15 @@ import type { ExplorerStrings } from "./strings";
  */
 export function FileStage({
   target,
+  repoId = null,
   path,
   surface,
   text,
   strings,
 }: {
   target: ExplorerTarget;
+  /** Repository the file lives in; `null` for the target root itself. */
+  repoId?: string | null;
   path: string;
   surface: ExplorerFileSurface;
   /** UTF-8 body for the text-backed surfaces; null while the read is in flight. */
@@ -40,7 +43,7 @@ export function FileStage({
   strings: ExplorerStrings;
 }) {
   if (surface === "image" || surface === "pdf" || surface === "video" || surface === "audio") {
-    return <MediaStage target={target} path={path} surface={surface} strings={strings} />;
+    return <MediaStage target={target} repoId={repoId} path={path} surface={surface} strings={strings} />;
   }
   if (text === null) {
     return <StageNote>{strings.loading}</StageNote>;
@@ -118,11 +121,13 @@ type MediaState =
  */
 function MediaStage({
   target,
+  repoId = null,
   path,
   surface,
   strings,
 }: {
   target: ExplorerTarget;
+  repoId?: string | null;
   path: string;
   surface: ExplorerFileSurface;
   strings: ExplorerStrings;
@@ -141,7 +146,7 @@ function MediaStage({
     };
 
     setState({ status: "loading" });
-    void window.desktopAPI.explorer.readFileBytes(target, path).then((result) => {
+    void window.desktopAPI.explorer.readFileBytes(target, path, { repoId }).then((result) => {
       if (cancelled) return;
       if (!result.ok) {
         setState({
@@ -171,7 +176,7 @@ function MediaStage({
       cancelled = true;
       release();
     };
-  }, [target, path, strings]);
+  }, [target, repoId, path, strings]);
 
   if (state.status === "loading") return <StageNote>{strings.loading}</StageNote>;
   if (state.status === "error") return <StageNote>{state.message}</StageNote>;

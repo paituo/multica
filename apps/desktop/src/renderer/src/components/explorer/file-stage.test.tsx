@@ -67,7 +67,7 @@ describe("media surfaces", () => {
 
     const image = await screen.findByRole("img", { name: "assets/logo.png" });
     expect(image).toHaveAttribute("src", "blob:mock-url");
-    expect(readFileBytes).toHaveBeenCalledWith(target, "assets/logo.png");
+    expect(readFileBytes).toHaveBeenCalledWith(target, "assets/logo.png", { repoId: null });
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     // The Blob carries the MIME the main process derived from the extension, so
     // the browser picks the decoder instead of guessing.
