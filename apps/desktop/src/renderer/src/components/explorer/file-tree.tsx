@@ -1,7 +1,9 @@
 import {
   Fragment,
   useCallback,
+  useEffect,
   useMemo,
+  useRef,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { ChevronDown, ChevronRight, FileText, FolderOpen } from "@multica/ui/icons";
@@ -60,6 +62,7 @@ export function FileTree({
   selectedPath,
   filter,
   expanded,
+  reveal = null,
   onToggle,
   decorations,
   onOpen,
@@ -75,6 +78,11 @@ export function FileTree({
    * per-directory state across refreshes.
    */
   expanded: ReadonlySet<string>;
+  /**
+   * Scroll this file into view once per `seq`. The caller has already opened
+   * its ancestors and cleared its filter; this only has to find the row.
+   */
+  reveal?: { path: string; seq: number } | null;
   onToggle: (path: string) => void;
   /** Git status per path; changed files get a coloured letter, as in VS Code. */
   decorations?: ReadonlyMap<string, FileStatusDecoration>;
@@ -87,6 +95,33 @@ export function FileTree({
   // Directories that contain a change, so a collapsed folder still hints at
   // where the work is (VS Code tints the folder name instead of adding a letter).
   const changedDirs = useMemo(() => parentDirectories(decorations?.keys() ?? []), [decorations]);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  /** Sequence number of the reveal last scrolled to. */
+  const revealedSeq = useRef(0);
+
+  /**
+   * Bring a revealed file into view.
+   *
+   * Re-runs on `expanded` and `tree` as well as on the request itself: the row
+   * does not exist until the caller's ancestor expansion has rendered and the
+   * file list has arrived, and a reveal that arrives before either must not be
+   * dropped. Once it has landed, the sequence number stops further retries.
+   */
+  useEffect(() => {
+    if (!reveal || reveal.seq === revealedSeq.current) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const row = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-tree-row]"),
+    ).find((candidate) => candidate.dataset.path === reveal.path);
+    if (!row) return;
+    revealedSeq.current = reveal.seq;
+    // Optional call: jsdom has no `scrollIntoView`, and a missing scroll is not
+    // worth an exception in a component test.
+    row.scrollIntoView?.({ block: "center" });
+    row.focus?.({ preventScroll: true });
+  }, [reveal, expanded, tree]);
 
   /**
    * Arrow-key navigation over the rendered rows.
@@ -179,6 +214,7 @@ export function FileTree({
 
   return (
     <div
+      ref={containerRef}
       className="min-h-0 flex-1 overflow-auto py-1"
       onKeyDown={onKeyDown}
       // The tree is one tab stop, then the arrow keys walk the rows — VS Code's

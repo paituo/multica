@@ -97,6 +97,17 @@ describe("useExplorerTabs", () => {
     expect(useExplorerTabs.getState().tabs.map((tab) => tab.id)).toEqual([TASK_TAB_ID, fileTab.id]);
     expect(useExplorerTabs.getState().activeId).toBe(fileTab.id);
   });
+
+  it("closes everything and returns to the task anchor", () => {
+    useExplorerTabs.getState().open(fileTab);
+    useExplorerTabs.getState().open(otherTab);
+    useExplorerTabs.getState().activate(otherTab.id);
+    useExplorerTabs.getState().closeAll();
+
+    const state = useExplorerTabs.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual([TASK_TAB_ID]);
+    expect(state.activeId).toBe(TASK_TAB_ID);
+  });
 });
 
 describe("explorer tab persistence", () => {

@@ -244,6 +244,57 @@ describe("ExplorerWindow tabs", () => {
   });
 });
 
+describe("ExplorerWindow tab menu", () => {
+  it("locates the open file in the tree, expanding the way to it", async () => {
+    await renderWindow();
+    // Start in Git: the reveal has to switch the rail back to Files, otherwise
+    // it would only scroll a panel nobody is looking at.
+    fireEvent.click(screen.getByRole("button", { name: strings.git }));
+    await openTabAndSettle("file", "src/c.ts");
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "src/c.ts" }), {
+      clientX: 120,
+      clientY: 40,
+      button: 2,
+    });
+    const item = await screen.findByText(strings.revealInFiles);
+    fireEvent.click(item);
+
+    // `src` was closed, so the row only exists because the reveal opened it —
+    // and it takes focus so the arrow keys continue from there.
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-tree-row][data-path="src/c.ts"]')).not.toBeNull(),
+    );
+    const row = document.querySelector('[data-tree-row][data-path="src/c.ts"]');
+    expect(document.activeElement).toBe(row);
+    expect(
+      document.querySelector('[data-explorer-panel="files"]')?.className ?? "",
+    ).not.toContain("hidden");
+  });
+
+  it("copies the absolute path through the main process", async () => {
+    const absolutePath = vi.fn().mockResolvedValue({ ok: true, absolutePath: "/worktree/MUL-1/a.ts" });
+    vi.stubGlobal("desktopAPI", {
+      explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, fileHistory, filePair, absolutePath },
+      closeWindow: vi.fn(),
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+
+    await renderWindow();
+    await openTabAndSettle("file", "a.ts");
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "a.ts" }), {
+      clientX: 120,
+      clientY: 40,
+      button: 2,
+    });
+    fireEvent.click(await screen.findByText(strings.copyPath));
+
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("/worktree/MUL-1/a.ts"));
+    expect(absolutePath).toHaveBeenCalledWith("worktree", "a.ts", { repoId: null });
+  });
+});
+
 describe("ExplorerWindow timeline", () => {
   it("puts the timeline under the file tree in the sidebar", async () => {
     await renderWindow();

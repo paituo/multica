@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -41,6 +41,7 @@ export function ChangesPanel({
   error,
   refreshToken,
   selected,
+  reveal,
   onOpenDiff,
   onOpenCommitFile,
   strings,
@@ -54,6 +55,8 @@ export function ChangesPanel({
   refreshToken: number;
   /** The diff tab on screen, so its row stays highlighted in its own section. */
   selected: { repoId: string; path: string } | null;
+  /** One-shot reveal request from the tab menu; see `FileReveal`. */
+  reveal?: { repoId: string | null; path: string; seq: number } | null;
   onOpenDiff: (repoId: string, entry: ExplorerFileEntry, base: string | null) => void;
   onOpenCommitFile: (repoId: string, rev: ExplorerCommit, path: string) => void;
   strings: ExplorerStrings;
@@ -62,9 +65,35 @@ export function ChangesPanel({
   const setChangesView = useExplorerViewPrefs((pref) => pref.setChangesView);
   const showUntracked = useExplorerViewPrefs((pref) => pref.showUntracked);
   const toggleShowUntracked = useExplorerViewPrefs((pref) => pref.toggleShowUntracked);
+  const setShowUntracked = useExplorerViewPrefs((pref) => pref.setShowUntracked);
   const [filter, setFilter] = useState("");
   /** Collapsed sections, by repository id. Every section starts open. */
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  /** The reveal handed down to the matching `ChangeList`, to scroll its row. */
+  const [rowReveal, setRowReveal] = useState<{
+    repoId: string | null;
+    path: string;
+    seq: number;
+  } | null>(null);
+
+  /**
+   * A reveal has to undo the three things that can hide its row — the panel
+   * filter, a collapsed untracked toggle, and the section itself — before the
+   * list can scroll to it.
+   */
+  useEffect(() => {
+    if (!reveal) return;
+    setFilter("");
+    setShowUntracked(true);
+    const repoId = reveal.repoId;
+    setCollapsed((previous) => {
+      if (repoId === null || !previous.has(repoId)) return previous;
+      const next = new Set(previous);
+      next.delete(repoId);
+      return next;
+    });
+    setRowReveal({ repoId, path: reveal.path, seq: reveal.seq });
+  }, [reveal, setShowUntracked]);
 
   if (error) return <p className="px-3 py-4 text-body text-muted-foreground">{error}</p>;
   if (pending || repos === null) {
@@ -192,6 +221,11 @@ export function ChangesPanel({
                     view={view}
                     showUntracked={showUntracked}
                     selectedPath={selected?.repoId === repo.id ? selected.path : null}
+                    reveal={
+                      rowReveal && (rowReveal.repoId === repo.id || (rowReveal.repoId === null && repo.id === "root"))
+                        ? rowReveal
+                        : null
+                    }
                     onOpenDiff={(entry, base) => onOpenDiff(repo.id, entry, base)}
                     strings={strings}
                   />

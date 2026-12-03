@@ -8,13 +8,17 @@ import {
   type ReactNode,
 } from "react";
 import {
+  Copy,
+  ExternalLink,
   FileText,
   GitBranch,
   ListEnd,
   ListX,
+  LocateFixed,
   RefreshCw,
   Search,
   X,
+  XCircle,
 } from "@multica/ui/icons";
 import { useAuthStore } from "@multica/core/auth";
 import { Button } from "@multica/ui/components/ui/button";
@@ -22,6 +26,8 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
 import { MulticaIcon } from "@multica/ui/components/common/multica-icon";
@@ -75,6 +81,23 @@ const TABPANEL_ID = "explorer-tabpanel";
 /** Tab element id, by position in the strip. */
 function tabElementId(index: number): string {
   return `explorer-tab-${index}`;
+}
+
+/**
+ * A one-shot "put this file on screen" request for a sidebar panel.
+ *
+ * `seq` increments per request so the same file can be revealed twice — the
+ * second click has to expand the folder again after the reader collapsed it,
+ * and an unchanged value would be a no-op.
+ */
+type RevealTarget = { repoId: string | null; path: string; seq: number };
+
+/**
+ * The file a tab points at, without the extra state the diff kinds pack after a
+ * NUL (`path\0base`, `path\0rev`).
+ */
+function tabRelativePath(tab: ExplorerTab): string {
+  return (tab.path ?? "").split("\u0000")[0] ?? "";
 }
 
 export function ExplorerWindow({ context }: { context: ExplorerWindowContext }) {
@@ -211,6 +234,7 @@ function ExplorerBody({
   const closeTab = useExplorerTabs((state) => state.close);
   const closeOtherTabs = useExplorerTabs((state) => state.closeOtherTabs);
   const closeTabsToRight = useExplorerTabs((state) => state.closeTabsToRight);
+  const closeAllTabs = useExplorerTabs((state) => state.closeAll);
   const activate = useExplorerTabs((state) => state.activate);
 
   // Restore once, then persist on every change. Scoped to this issue, and kept
@@ -384,6 +408,103 @@ function ExplorerBody({
   /** The file tab whose history the sidebar timeline shows, if any. */
   const activeFileTab = activeTab?.kind === "file" ? activeTab : null;
 
+  /**
+   * "Reveal" requests coming from the tab context menu.
+   *
+   * The sidebar panels own their expand/collapse, filter and scroll state, so
+   * these cannot be expressed as "open this path" — they travel as a one-shot
+   * signal that the panel consumes. `seq` makes two reveals of the same file
+   * two events; without it, asking again after collapsing the folder would do
+   * nothing at all.
+   */
+  const [fileReveal, setFileReveal] = useState<RevealTarget | null>(null);
+  const [changeReveal, setChangeReveal] = useState<RevealTarget | null>(null);
+
+  const copyTabPath = useCallback(
+    async (tab: ExplorerTab) => {
+      const path = tabRelativePath(tab);
+      if (!path) return;
+      // The absolute form only exists in the main process, which also means a
+      // copy of a path outside the task directory is impossible by construction.
+      const result = await window.desktopAPI.explorer.absolutePath(target, path, {
+        repoId: tab.repoId ?? null,
+      });
+      if (!result.ok) return;
+      try {
+        await navigator.clipboard.writeText(result.absolutePath);
+      } catch {
+        // Clipboard denied (rare, and only when the window lost focus mid-click).
+      }
+    },
+    [target],
+  );
+
+  const copyTabRelativePath = useCallback(async (tab: ExplorerTab) => {
+    const path = tabRelativePath(tab);
+    if (!path) return;
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch {
+      // See above.
+    }
+  }, []);
+
+  const showTabInFolder = useCallback(
+    async (tab: ExplorerTab) => {
+      const path = tabRelativePath(tab);
+      if (!path) return;
+      await window.desktopAPI.explorer.showInFolder(target, path, { repoId: tab.repoId ?? null });
+    },
+    [target],
+  );
+
+  const revealTabInFiles = useCallback(
+    (tab: ExplorerTab) => {
+      const path = tabRelativePath(tab);
+      if (!path) return;
+      selectPanel("files");
+      setFileReveal((previous) => ({
+        repoId: tab.repoId ?? null,
+        path,
+        seq: (previous?.seq ?? 0) + 1,
+      }));
+    },
+    [selectPanel],
+  );
+
+  const revealTabInChanges = useCallback(
+    (tab: ExplorerTab) => {
+      const path = tabRelativePath(tab);
+      if (!path) return;
+      selectPanel("changes");
+      setChangeReveal((previous) => ({
+        repoId: tab.repoId ?? null,
+        path,
+        seq: (previous?.seq ?? 0) + 1,
+      }));
+    },
+    [selectPanel],
+  );
+
+  /**
+   * `Shift+Alt+C` / `Shift+Alt+R`, VS Code's copy-path and show-in-OS
+   * shortcuts. Chords (`Ctrl+K Ctrl+Shift+C`) are not bound: this window binds
+   * single strokes only, and a half-entered chord would swallow the next key.
+   */
+  useEffect(() => {
+    if (!activeTab) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.shiftKey || !event.altKey || event.ctrlKey || event.metaKey) return;
+      const key = event.key.toLowerCase();
+      if (key !== "c" && key !== "r") return;
+      event.preventDefault();
+      if (key === "c") void copyTabPath(activeTab);
+      else void showTabInFolder(activeTab);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeTab, copyTabPath, showTabInFolder]);
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <ExplorerTabBar
@@ -393,6 +514,12 @@ function ExplorerBody({
         onClose={closeTab}
         onCloseOthers={closeOtherTabs}
         onCloseRight={closeTabsToRight}
+        onCloseAll={closeAllTabs}
+        onCopyPath={(tab) => void copyTabPath(tab)}
+        onCopyRelativePath={(tab) => void copyTabRelativePath(tab)}
+        onRevealInFiles={revealTabInFiles}
+        onRevealInSourceControl={revealTabInChanges}
+        onShowInFolder={(tab) => void showTabInFolder(tab)}
         onRefresh={() => setRefreshToken((value) => value + 1)}
         strings={strings}
       />
@@ -444,6 +571,7 @@ function ExplorerBody({
                               ? { repoId: activeTab.repoId ?? null, path: activeTab.path ?? "" }
                               : null
                           }
+                          reveal={fileReveal}
                           onOpen={openFile}
                           strings={strings}
                         />
@@ -483,6 +611,7 @@ function ExplorerBody({
                         error={reposError}
                         refreshToken={refreshToken}
                         selected={activeChange}
+                        reveal={changeReveal}
                         onOpenDiff={openDiff}
                         onOpenCommitFile={openCommitDiff}
                         strings={strings}
@@ -797,6 +926,12 @@ function ExplorerTabBar({
   onClose,
   onCloseOthers,
   onCloseRight,
+  onCloseAll,
+  onCopyPath,
+  onCopyRelativePath,
+  onRevealInFiles,
+  onRevealInSourceControl,
+  onShowInFolder,
   onRefresh,
   strings,
 }: {
@@ -806,6 +941,12 @@ function ExplorerTabBar({
   onClose: (id: string) => void;
   onCloseOthers: (id: string) => void;
   onCloseRight: (id: string) => void;
+  onCloseAll: () => void;
+  onCopyPath: (tab: ExplorerTab) => void;
+  onCopyRelativePath: (tab: ExplorerTab) => void;
+  onRevealInFiles: (tab: ExplorerTab) => void;
+  onRevealInSourceControl: (tab: ExplorerTab) => void;
+  onShowInFolder: (tab: ExplorerTab) => void;
   onRefresh: () => void;
   strings: ExplorerStrings;
 }) {
@@ -867,6 +1008,12 @@ function ExplorerTabBar({
           const closable = tab.id !== TASK_TAB_ID;
           const hasOthers = tabs.some((item) => item.id !== TASK_TAB_ID && item.id !== tab.id);
           const hasRight = tabs.some((item, position) => position > index && item.id !== TASK_TAB_ID);
+          // The task tab is a view of the whole directory, not a file: nothing
+          // that needs a path — copying, revealing, showing on disk — applies.
+          const hasPath = Boolean(tab.path);
+          // Only a working-tree diff has a row in the Source Control view; a
+          // commit diff may be for a file that is not currently modified.
+          const inChanges = hasPath && tab.kind === "diff";
           const surface = (
             <div
               role="tab"
@@ -949,6 +1096,39 @@ function ExplorerTabBar({
                 <ContextMenuItem disabled={!hasRight} onClick={() => onCloseRight(tab.id)}>
                   <ListEnd />
                   {strings.closeRight}
+                </ContextMenuItem>
+                <ContextMenuItem disabled={tabs.length <= 1} onClick={onCloseAll}>
+                  <XCircle />
+                  {strings.closeAll}
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                <ContextMenuItem disabled={!hasPath} onClick={() => onCopyPath(tab)}>
+                  <Copy />
+                  {strings.copyPath}
+                  <ContextMenuShortcut>{strings.shortcutCopyPath}</ContextMenuShortcut>
+                </ContextMenuItem>
+                <ContextMenuItem disabled={!hasPath} onClick={() => onCopyRelativePath(tab)}>
+                  <Copy />
+                  {strings.copyRelativePath}
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                {/*
+                 * The two "reveal" entries are what the reader reaches for after
+                 * opening a file from a search hit or a diff: the tab tells them
+                 * what is open, not where it is.
+                 */}
+                <ContextMenuItem disabled={!hasPath} onClick={() => onRevealInFiles(tab)}>
+                  <LocateFixed />
+                  {strings.revealInFiles}
+                </ContextMenuItem>
+                <ContextMenuItem disabled={!inChanges} onClick={() => onRevealInSourceControl(tab)}>
+                  <GitBranch />
+                  {strings.revealInSourceControl}
+                </ContextMenuItem>
+                <ContextMenuItem disabled={!hasPath} onClick={() => onShowInFolder(tab)}>
+                  <ExternalLink />
+                  {strings.showInFolder}
+                  <ContextMenuShortcut>{strings.shortcutShowInFolder}</ContextMenuShortcut>
                 </ContextMenuItem>
               </ContextMenuContent>
             </ContextMenu>

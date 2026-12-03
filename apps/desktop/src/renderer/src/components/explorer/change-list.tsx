@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Folder } from "@multica/ui/icons";
 import type {
   ExplorerChangeSet,
@@ -220,6 +220,9 @@ function FileRow({
       type="button"
       onClick={onOpen}
       aria-current={selected ? "true" : undefined}
+      // Read by the reveal scroll and by the component tests: the row's identity
+      // is its path, not its position.
+      data-change-row={entry.path}
       className={[
         "flex w-full items-center gap-2 rounded-sm py-[3px] pr-2 text-left text-[12px] leading-5",
         // VS Code keeps the open file's row highlighted in the change list, so
@@ -359,6 +362,7 @@ export function ChangeList({
   filter = "",
   view = "list",
   showUntracked = true,
+  reveal = null,
   onOpenDiff,
   strings,
 }: {
@@ -371,10 +375,18 @@ export function ChangeList({
   filter?: string;
   view?: "list" | "tree";
   showUntracked?: boolean;
+  /**
+   * Scroll this row into view once per `seq`. The panel has already cleared its
+   * filter and opened the section; finding the row is all that is left.
+   */
+  reveal?: { path: string; seq: number } | null;
   onOpenDiff: (entry: ExplorerFileEntry, base: string | null) => void;
   strings: ExplorerStrings;
 }) {
   const [state, setState] = useState<ListState>({ status: "loading" });
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  /** Sequence number of the reveal last scrolled to. */
+  const revealedSeq = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -434,10 +446,30 @@ export function ChangeList({
     [entries],
   );
 
+  /**
+   * Bring a revealed row into view.
+   *
+   * Re-runs on `state` and `view` as well as on the request: the row only exists
+   * after the status arrives, and tree mode renders a different set of rows. Once
+   * it has landed, the sequence number stops further retries — so a later filter
+   * change does not yank the list back to a reveal from five minutes ago.
+   */
+  useEffect(() => {
+    if (!reveal || reveal.seq === revealedSeq.current) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const row = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-change-row]"),
+    ).find((candidate) => candidate.dataset.changeRow === reveal.path);
+    if (!row) return;
+    revealedSeq.current = reveal.seq;
+    // Optional call: jsdom has no `scrollIntoView`.
+    row.scrollIntoView?.({ block: "center" });
+  }, [reveal, state, view]);
+
   if (state.status === "loading") {
     return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loading}</p>;
   }
-
   if (state.status === "error") {
     return <p className="px-3 py-2 text-[11px] text-muted-foreground">{state.message}</p>;
   }
@@ -460,7 +492,7 @@ export function ChangeList({
       {entries.length === 0 ? (
         <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.filterNoMatch}</p>
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto py-1">
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto py-1">
           {groups.map((group) => (
             <ChangeGroupSection
               key={group.id}

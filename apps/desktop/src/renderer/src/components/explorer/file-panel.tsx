@@ -32,6 +32,25 @@ import type { ExplorerStrings } from "./strings";
 /** Expand-all / collapse-all, broadcast to the sections once per click. */
 type TreeCommand = { seq: number; mode: "expand" | "collapse" };
 
+/**
+ * A "put this file on screen" request from the tab context menu.
+ *
+ * `seq` increments per request so the same file can be revealed twice — the
+ * second click has to re-expand what the reader collapsed in between.
+ */
+export type FileReveal = { repoId: string | null; path: string; seq: number };
+
+/**
+ * Whether a request targets this section.
+ *
+ * A tab restored from before repositories were listed has no `repoId`; it was
+ * opened when the target root was the only section there was, so it means
+ * `root`.
+ */
+function revealTargets(revealId: string | null, repoId: string): boolean {
+  return revealId === repoId || (revealId === null && repoId === "root");
+}
+
 export function FilePanel({
   target,
   repos,
@@ -39,6 +58,7 @@ export function FilePanel({
   error,
   refreshToken,
   selected,
+  reveal,
   onOpen,
   strings,
 }: {
@@ -55,6 +75,8 @@ export function FilePanel({
    * highlighted.
    */
   selected: { repoId: string | null; path: string } | null;
+  /** One-shot reveal request from the tab menu; see `FileReveal`. */
+  reveal?: FileReveal | null;
   onOpen: (repoId: string, path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -71,6 +93,23 @@ export function FilePanel({
       return next;
     });
   };
+
+  /**
+   * A reveal has to clear the two things that would hide its row: a filter the
+   * file does not match, and a collapsed section. Both are panel-level state, so
+   * this is the only place that can do it.
+   */
+  useEffect(() => {
+    if (!reveal) return;
+    const repoId = reveal.repoId;
+    setFilter("");
+    setCollapsed((previous) => {
+      if (repoId === null || !previous.has(repoId)) return previous;
+      const next = new Set(previous);
+      next.delete(repoId);
+      return next;
+    });
+  }, [reveal]);
 
   if (error) return <p className="px-3 py-4 text-body text-muted-foreground">{error}</p>;
   if (pending || repos === null) {
@@ -113,6 +152,8 @@ export function FilePanel({
       <div className="min-h-0 flex-1 overflow-auto">
         {repos.map((repo) => {
           const open = !collapsed.has(repo.id);
+          const repoReveal =
+            reveal && revealTargets(reveal.repoId, repo.id) ? reveal : null;
           return (
             <div key={repo.id} data-explorer-repo={repo.id}>
               {showHeaders && (
@@ -149,6 +190,7 @@ export function FilePanel({
                   command={command}
                   refreshToken={refreshToken}
                   selectedPath={selected && selected.repoId === repo.id ? selected.path : null}
+                  reveal={repoReveal}
                   onOpen={(path) => onOpen(repo.id, path)}
                   strings={strings}
                 />
@@ -175,6 +217,7 @@ export function RepoFileSection({
   command,
   refreshToken,
   selectedPath,
+  reveal = null,
   onOpen,
   strings,
 }: {
@@ -184,6 +227,8 @@ export function RepoFileSection({
   command: TreeCommand;
   refreshToken: number;
   selectedPath: string | null;
+  /** Reveal request addressed at this repository, or null. */
+  reveal?: FileReveal | null;
   onOpen: (path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -241,6 +286,27 @@ export function RepoFileSection({
     setExpanded(command.mode === "expand" && files ? parentDirectories(files) : new Set());
   }, [command, files]);
 
+  /**
+   * A reveal opens the directories that lead to the file, on top of whatever
+   * the reader had open — collapsing them is *their* state, so it is merged
+   * rather than replaced.
+   */
+  useEffect(() => {
+    if (!reveal) return;
+    const ancestors = parentDirectories([reveal.path]);
+    setExpanded((previous) => {
+      let changed = false;
+      const next = new Set(previous);
+      for (const dir of ancestors) {
+        if (!next.has(dir)) {
+          next.add(dir);
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
+  }, [reveal]);
+
   const toggle = (path: string) => {
     setExpanded((previous) => {
       const next = new Set(previous);
@@ -260,6 +326,7 @@ export function RepoFileSection({
         selectedPath={selectedPath}
         filter={filter}
         expanded={expanded}
+        reveal={reveal}
         onToggle={toggle}
         decorations={decorations}
         onOpen={onOpen}

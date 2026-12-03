@@ -65,6 +65,8 @@ type ExplorerTabsState = {
   closeOtherTabs: (id: string) => void;
   /** Closes the tabs positioned after `id`; the task anchor always survives. */
   closeTabsToRight: (id: string) => void;
+  /** Closes every tab but the task anchor, which becomes active again. */
+  closeAll: () => void;
   activate: (id: string) => void;
   reset: (tabs: ExplorerTab[], activeId: string) => void;
 };
@@ -126,6 +128,13 @@ export const useExplorerTabs = create<ExplorerTabsState>((set) => ({
         ? state.activeId
         : tabs[tabs.length - 1]?.id ?? TASK_TAB_ID;
       return { tabs, activeId };
+    }),
+  closeAll: () =>
+    set((state) => {
+      const tabs = state.tabs.filter((item) => item.id === TASK_TAB_ID);
+      // `reset` guarantees the anchor exists; the fallback keeps a store that was
+      // driven directly in a test from ending up with no tab at all.
+      return { tabs, activeId: tabs[0]?.id ?? TASK_TAB_ID };
     }),
   reset: (tabs, activeId) => set({ tabs, activeId }),
 }));

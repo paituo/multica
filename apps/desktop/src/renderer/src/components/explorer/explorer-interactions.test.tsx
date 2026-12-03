@@ -170,7 +170,7 @@ describe("FileTree", () => {
     ["README.md", { status: "??", untracked: true }],
   ]);
 
-  function renderTree(expanded: ReadonlySet<string> = new Set()) {
+  function renderTree(expanded: ReadonlySet<string> = new Set(), reveal: { path: string; seq: number } | null = null) {
     const onToggle = vi.fn();
     const onOpen = vi.fn();
     render(
@@ -179,6 +179,7 @@ describe("FileTree", () => {
         selectedPath="src/app.ts"
         filter=""
         expanded={expanded}
+        reveal={reveal}
         onToggle={onToggle}
         decorations={decorations}
         onOpen={onOpen}
@@ -196,8 +197,7 @@ describe("FileTree", () => {
     expect(screen.getByTitle("src/deep/util.ts")).not.toHaveTextContent(/[MAU]/);
   });
 
-  it("keeps directories closed until the caller expands them", () => {
-    const { onToggle } = renderTree();
+  it("keeps directories closed until the caller expands them", () => {    const { onToggle } = renderTree();
     expect(screen.queryByTitle("src/app.ts")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTitle("src"));
@@ -208,6 +208,46 @@ describe("FileTree", () => {
     const { onOpen } = renderTree(new Set(["src"]));
     fireEvent.click(screen.getByTitle("src/app.ts"));
     expect(onOpen).toHaveBeenCalledWith("src/app.ts");
+  });
+
+  it("moves focus to the revealed row, so the reader can arrow away from it", () => {
+    renderTree(new Set(["src", "src/deep"]), { path: "src/deep/util.ts", seq: 1 });
+    expect(document.activeElement).toBe(screen.getByTitle("src/deep/util.ts"));
+  });
+
+  it("ignores a reveal whose row is not rendered yet, then lands when it is", () => {
+    // The first render has `src` open but not `src/deep`: the row does not
+    // exist, so nothing may be focused — and the same request must still work
+    // once the caller has opened the rest of the path.
+    const { rerender } = render(
+      <FileTree
+        files={files}
+        selectedPath="src/app.ts"
+        filter=""
+        expanded={new Set(["src"])}
+        reveal={{ path: "src/deep/util.ts", seq: 1 }}
+        onToggle={vi.fn()}
+        decorations={decorations}
+        onOpen={vi.fn()}
+        strings={strings}
+      />,
+    );
+    expect(screen.queryByTitle("src/deep/util.ts")).not.toBeInTheDocument();
+
+    rerender(
+      <FileTree
+        files={files}
+        selectedPath="src/app.ts"
+        filter=""
+        expanded={new Set(["src", "src/deep"])}
+        reveal={{ path: "src/deep/util.ts", seq: 1 }}
+        onToggle={vi.fn()}
+        decorations={decorations}
+        onOpen={vi.fn()}
+        strings={strings}
+      />,
+    );
+    expect(document.activeElement).toBe(screen.getByTitle("src/deep/util.ts"));
   });
 
   it("walks the visible rows with the arrow keys", () => {
