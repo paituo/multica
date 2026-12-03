@@ -578,39 +578,7 @@ function createMainWindow(saved: WindowState = {}): BrowserWindow {
   // renderer keydown and the application-menu accelerator from double-firing.
   installWindowShortcutHandler(window);
 
-  // Dev-mode renderer diagnostics. When the renderer crashes hard enough
-  // that DevTools can't be opened (white screen with no clickable surface),
-  // the only way to recover the actual JS error is to forward it from the
-  // main process to the dev launcher log. Without these, the
-  // user sees only the daemon-manager polling noise (`Render frame was
-  // disposed before WebFrameMain could be accessed`) which is a downstream
-  // symptom, not the cause.
-  //
-  // Gated by `is.dev` to keep production logs clean — packaged builds ship
-  // failures to crash-reporting separately.
-  if (devLog) {
-    // Forward every renderer-side console.* call. The detail object also
-    // carries source URL + line — included so a thrown stack trace from
-    // window.onerror is traceable back to a file.
-    window.webContents.on("console-message", (details) => {
-      const { level, message, sourceId, lineNumber } = details;
-      devLog(level, `${message} (${sourceId}:${lineNumber})`);
-    });
-
-    // Fires when loadURL / loadFile can't reach its target (dev server
-    // not up yet, network blip, file missing). errorCode is a Chromium
-    // net error number; -3 = ABORTED is normal during HMR and skipped.
-    window.webContents.on(
-      "did-fail-load",
-      (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-        if (errorCode === -3) return;
-        devLog(
-          "did-fail-load",
-          `code=${errorCode} desc=${errorDescription} url=${validatedURL} mainFrame=${isMainFrame}`,
-        );
-      },
-    );
-  }
+  installDevRendererLogging(window, devLog);
 
   installRendererRecoveryHandlers(window as unknown as RendererRecoveryWindow, {
     isDev: is.dev,
@@ -694,6 +662,7 @@ function createIssueWindow(context: IssueWindowContext): void {
     return { action: "deny" };
   });
   installWindowShortcutHandler(window);
+  installDevRendererLogging(window, devLog);
 
   const initialRouteContext = sanitizeRendererRouteContext({
     surface: "tab",
@@ -746,6 +715,51 @@ function createIssueWindow(context: IssueWindowContext): void {
  * ~85-line assembly means upstream edits to the issue-window path never collide
  * with it, at the cost of having to mirror genuinely new setup steps by hand.
  */
+/**
+ * Dev-mode renderer diagnostics, for every window that hosts the renderer.
+ *
+ * When the renderer crashes hard enough that DevTools can't be opened (white
+ * screen with no clickable surface, or a crash view that replaced the tree),
+ * forwarding `console.*` and failed loads to the dev launcher log is the only
+ * way to recover the actual JS error. Without it the user sees only the
+ * daemon-manager polling noise (`Render frame was disposed before WebFrameMain
+ * could be accessed`), which is a downstream symptom, not the cause.
+ *
+ * Shared by the main window and the explorer window: the explorer used to omit
+ * it, so a render-time throw in that window left nothing in the log at all —
+ * the message existed only in DevTools of a window that was already broken.
+ *
+ * Gated by `is.dev` at the call site to keep production logs clean — packaged
+ * builds ship failures to crash-reporting separately.
+ */
+function installDevRendererLogging(
+  window: BrowserWindow,
+  log: ReturnType<typeof createBestEffortDevLog> | undefined,
+): void {
+  if (!log) return;
+  // Forward every renderer-side console.* call. The detail object also carries
+  // source URL + line — included so a thrown stack trace from window.onerror is
+  // traceable back to a file.
+  window.webContents.on("console-message", (details) => {
+    const { level, message, sourceId, lineNumber } = details;
+    log(level, `${message} (${sourceId}:${lineNumber})`);
+  });
+
+  // Fires when loadURL / loadFile can't reach its target (dev server not up
+  // yet, network blip, file missing). errorCode is a Chromium net error
+  // number; -3 = ABORTED is normal during HMR and skipped.
+  window.webContents.on(
+    "did-fail-load",
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (errorCode === -3) return;
+      log(
+        "did-fail-load",
+        `code=${errorCode} desc=${errorDescription} url=${validatedURL} mainFrame=${isMainFrame}`,
+      );
+    },
+  );
+}
+
 function createExplorerWindow(context: ExplorerWindowContext): void {
   const existing = explorerWindows.get(context.issueId);
   if (existing && !existing.isDestroyed()) {
@@ -842,6 +856,7 @@ function createExplorerWindow(context: ExplorerWindowContext): void {
     return { action: "deny" };
   });
   installWindowShortcutHandler(window);
+  installDevRendererLogging(window, devLog);
 
   const initialRouteContext = sanitizeRendererRouteContext({
     surface: "tab",
