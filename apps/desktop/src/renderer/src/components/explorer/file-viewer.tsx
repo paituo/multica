@@ -13,7 +13,7 @@ import { DEFAULT_CODE_FONT_SIZE, useExplorerViewPrefs } from "@/stores/explorer-
 import { CodeToolbar } from "./code-toolbar";
 import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
 import { FileStage } from "./file-stage";
-import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco } from "./monaco-setup";
+import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
 import { PreviewFindBar } from "./preview-find-bar";
 import { useHighlightMatches, usePreviewMatches } from "./preview-find";
 import "./preview-find.css";
@@ -87,6 +87,20 @@ export function FileViewer({
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const modelRef = useRef<monaco.editor.ITextModel | null>(null);
   const modelSeq = useRef(0);
+  /**
+   * The editor may only be created after the VS Code service graph is up; the
+   * effects below are keyed on this flag so they run a second time once it is.
+   */
+  const [monacoReady, setMonacoReady] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void ready.then(() => {
+      if (alive) setMonacoReady(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const fontSize = useExplorerViewPrefs((pref) => pref.codeFontSize);
   const wordWrap = useExplorerViewPrefs((pref) => pref.wordWrap);
@@ -217,7 +231,7 @@ export function FileViewer({
   // position, the find widget and the undo stack on every toggle.
   useEffect(() => {
     const host = hostRef.current;
-    if (!hasText || !host) return;
+    if (!monacoReady || !hasText || !host) return;
 
     const editor = monaco.editor.create(host, {
       ...BASE_EDITOR_OPTIONS,
@@ -233,7 +247,7 @@ export function FileViewer({
       modelRef.current?.dispose();
       modelRef.current = null;
     };
-  }, [hasText]);
+  }, [hasText, monacoReady]);
 
   // A fresh model per document — the URI has to differ, and the old model must
   // stay the editor's until the swap has happened.
@@ -255,7 +269,7 @@ export function FileViewer({
     modelRef.current = model;
     previous?.dispose();
     if (previous) editor.setScrollTop(scrollTop);
-  }, [text, language, path]);
+  }, [text, language, path, monacoReady]);
 
   /**
    * Jump to a search hit.
@@ -276,7 +290,7 @@ export function FileViewer({
     editor.revealLineInCenter(line);
     editor.setPosition({ lineNumber: line, column: Math.max(1, revealColumn ?? 1) });
     editor.focus();
-  }, [text, path, revealLine, revealColumn]);
+  }, [text, path, revealLine, revealColumn, monacoReady]);
 
   // Options are pushed, never re-created: `updateOptions` keeps the scroll
   // position and the find widget alive. This also covers the case where the

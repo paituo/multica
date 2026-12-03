@@ -10,7 +10,7 @@ import {
 import type { ExplorerFilePair } from "../../../../shared/explorer-api";
 import { SPLIT_MIN_WIDTH, useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
 import { CodeToolbar } from "./code-toolbar";
-import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco } from "./monaco-setup";
+import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
 import type { ExplorerStrings } from "./strings";
 import { useCtrlWheelZoom } from "./use-ctrl-wheel-zoom";
 import { useElementSize } from "./use-element-size";
@@ -76,6 +76,17 @@ export function DiffView({
   const editorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const modelsRef = useRef<monaco.editor.ITextModel[]>([]);
   const modelSeq = useRef(0);
+  /** See `FileViewer`: the editor cannot exist before the service graph is up. */
+  const [monacoReady, setMonacoReady] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void ready.then(() => {
+      if (alive) setMonacoReady(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const fontSize = useExplorerViewPrefs((pref) => pref.codeFontSize);
   const wordWrap = useExplorerViewPrefs((pref) => pref.wordWrap);
@@ -105,7 +116,7 @@ export function DiffView({
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host) return;
+    if (!monacoReady || !host) return;
 
     const editor = monaco.editor.createDiffEditor(host, {
       ...BASE_EDITOR_OPTIONS,
@@ -128,7 +139,7 @@ export function DiffView({
       for (const model of modelsRef.current) model.dispose();
       modelsRef.current = [];
     };
-  }, []);
+  }, [monacoReady]);
 
   // Two documents, re-created whenever the pair changes. A disposed model must
   // never be the editor's current model, so the swap happens before the old
@@ -153,7 +164,7 @@ export function DiffView({
     const previous = modelsRef.current;
     modelsRef.current = [originalModel, modifiedModel];
     for (const model of previous) model.dispose();
-  }, [pair, renderable]);
+  }, [pair, renderable, monacoReady]);
 
   // Options are pushed rather than re-creating the editor: `updateOptions` keeps
   // scroll position, selection and the find widget alive across a toggle.

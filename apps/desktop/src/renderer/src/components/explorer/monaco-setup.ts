@@ -1,159 +1,152 @@
-// Must be evaluated **before** `monaco-editor` (ES module imports run in
-// source order). The bundled languages set `globalThis._VSCODE_NLS_MESSAGES`
-// and `globalThis._VSCODE_NLS_LANGUAGE` as a side effect, and Monaco reads both
-// while its own modules are being evaluated (`localize()` runs at module scope
-// in dozens of contributions) — import it afterwards and every string stays
-// English. Specifier is the shallow form for the same `exports` reason as the
-// worker below: `esm/vs/nls/...` would be doubled.
-import "monaco-editor/nls/lang/zh-cn.js";
 import * as monaco from "monaco-editor";
-// `monaco-editor/editor/editor.worker.js` — not the deep `esm/vs/...` path.
-// Monaco 0.58 declares `"./*": "./esm/vs/*.js"` in its `exports`, so a deep
-// specifier gets doubled into `esm/vs/esm/vs/...` and Vite fails to resolve it.
-import editorWorker from "monaco-editor/editor/editor.worker.js?worker";
+// `monaco-editor` is an alias for `@codingame/monaco-vscode-editor-api` (see
+// `apps/desktop/package.json`): the standalone editor API extracted from
+// VS Code, which is what `monaco-languageclient` speaks to. Its `exports` map
+// has no `"./*"` wildcard, so every deep specifier must be the full
+// `esm/vs/...` path — the old `monaco-editor/editor/editor.worker.js` shorthand
+// resolves to nothing here.
+import editorWorker from "monaco-editor/esm/vs/editor/editor.worker.js?worker";
+import { MonacoVscodeApiWrapper } from "monaco-languageclient/vscodeApiWrapper";
+import getBaseServiceOverride from "@codingame/monaco-vscode-base-service-override";
+import getHostServiceOverride from "@codingame/monaco-vscode-host-service-override";
 
 /**
  * Monaco bootstrap for the explorer window.
  *
- * Kept in its own module for two reasons:
+ * Two things changed when the editor kernel moved from `monaco-editor` to the
+ * VS Code services stack:
  *
- * 1. `MonacoEnvironment` must be assigned **before** any editor is created, and
- *    a module import is the only place that ordering is guaranteed.
- * 2. The themes below are the single point where the editor is taught our
- *    palette. Monaco only accepts hex / rgba, while the app's Tailwind v4
- *    variables resolve to `oklch(...)`, so the values are pinned here next to
- *    the swatches they imitate rather than converted at runtime.
+ * 1. Startup is **asynchronous**. `initialize()` wires the service graph before
+ *    the first editor may exist, so `ready` has to be awaited by every caller
+ *    that creates an editor, a model or a theme.
+ * 2. The runtime is configured as `classic` with the monarch tokenizer, not
+ *    `extended` with textmate: the extended profile expects a theme service,
+ *    and that service refuses to load without textmate, which drags in the
+ *    oniguruma WASM build and its grammars. The explorer needs colour, not
+ *    semantic tokens from a grammar.
+ *
+ * Grammars are not part of the editor API (`./esm/vs/basic-languages/*` maps to
+ * an empty module), which is why `@codingame/monaco-vscode-standalone-languages`
+ * is imported below: without it every file would render monochrome.
  */
 
 declare global {
   var MonacoEnvironment: monaco.Environment | undefined;
 }
 
-// Monaco asks for a worker per language service. The explorer only needs the
-// base editor worker: the TypeScript/JSON/CSS/HTML services are kept out of the
-// bundle by `electron.vite.monaco.ts`, because a read-only blob viewer has no
-// project for them to analyse and their workers alone cost ~9 MB.
+// One worker for everything the standalone editor asks for. The explorer has no
+// language service of its own — Go symbols arrive over LSP from a real server in
+// the main process — so `editorWorkerService` is the only label that is ever
+// requested, and `getWorker` covers it.
 self.MonacoEnvironment = {
   getWorker() {
     return new editorWorker();
   },
 };
 
-/**
- * Belt and braces for the build-time exclusion in `electron.vite.monaco.ts`.
- *
- * That plugin keeps the four language services the `monaco-editor` barrel
- * registers (TypeScript, JSON, CSS, HTML) out of the module graph, which is
- * what actually fixes the worker errors: measured in the harness, opening a
- * `.ts` file raised `Missing requestHandler or method: provideInlayHints`,
- * then `getSyntacticDiagnostics`, and a `.json` file raised `resetSchema`.
- * Nothing here can substitute for it — `setModeConfiguration({})` was tried
- * first and still let `resetSchema` through, because the JSON mode sends that
- * while it sets up, before any provider is consulted.
- *
- * What is left is the case where some other entry point imports the barrel
- * without going through the build hook (a test runner, a scratch page): the
- * services come back, and every provider then posts to the editor worker,
- * which has no handler for any of it. Disabling every mode flag stops the
- * providers that *are* reached that way, so the failure degrades to missing
- * hovers rather than a thrown worker error.
- *
- * The namespaces are reached with a bracket lookup because when the build hook
- * does its job they do not exist at all, and a typed access would read as if
- * they did.
- */
-type ModeConfiguration = Record<string, boolean>;
-interface LanguageDefaults {
-  setModeConfiguration?(configuration: ModeConfiguration): void;
-}
-interface LanguageNamespace {
-  defaults?: LanguageDefaults;
-  typescriptDefaults?: LanguageDefaults;
-  javascriptDefaults?: LanguageDefaults;
-  cssDefaults?: LanguageDefaults;
-  lessDefaults?: LanguageDefaults;
-  scssDefaults?: LanguageDefaults;
-  htmlDefaults?: LanguageDefaults;
-  handlebarDefaults?: LanguageDefaults;
-  razorDefaults?: LanguageDefaults;
-}
-
-function disableLanguageServices(): void {
-  const languages = monaco.languages as unknown as Record<string, LanguageNamespace | undefined>;
-  const namespaces = ["typescript", "json", "css", "html"];
-  for (const namespace of namespaces) {
-    const group = languages[namespace];
-    if (!group) continue;
-    for (const value of Object.values(group)) {
-      // Every entry of these namespaces is a `LanguageServiceDefaultsImpl`;
-      // `defaults` is the one non-defaults field and simply lacks the method.
-      value?.setModeConfiguration?.({});
-    }
-  }
-}
-
-disableLanguageServices();
-
 export const LIGHT_THEME = "multica-light";
 export const DARK_THEME = "multica-dark";
 
-monaco.editor.defineTheme(LIGHT_THEME, {
-  base: "vs",
-  inherit: true,
-  rules: [],
-  colors: {
-    "editor.background": "#ffffff",
-    "editor.foreground": "#18181b",
-    "editorGutter.background": "#ffffff",
-    "editorLineNumber.foreground": "#a1a1aa",
-    "editorLineNumber.activeForeground": "#52525b",
-    "editor.lineHighlightBackground": "#00000000",
-    "editor.selectionBackground": "#3b82f633",
-    "editorWidget.background": "#ffffff",
-    "editorWidget.border": "#e4e4e7",
-    "editorOverviewRuler.border": "#00000000",
-    "diffEditor.insertedLineBackground": "#10b98114",
-    "diffEditor.insertedTextBackground": "#10b98133",
-    "diffEditor.removedLineBackground": "#ef444414",
-    "diffEditor.removedTextBackground": "#ef444433",
-    "diffEditor.diagonalFill": "#e4e4e7",
-    "diffEditor.unchangedRegionBackground": "#f4f4f5",
-    "diffEditor.unchangedRegionForeground": "#71717a",
-    "diffEditor.unchangedCodeBackground": "#f4f4f5",
-    "scrollbarSlider.background": "#00000014",
-    "scrollbarSlider.hoverBackground": "#00000024",
-    "scrollbarSlider.activeBackground": "#00000033",
-  },
-});
+/**
+ * Monaco only accepts hex / rgba in a theme, while the app's Tailwind v4
+ * variables resolve to `oklch(...)`, so the palette is pinned here next to the
+ * swatches it imitates rather than converted at runtime.
+ */
+function defineThemes(): void {
+  monaco.editor.defineTheme(LIGHT_THEME, {
+    base: "vs",
+    inherit: true,
+    rules: [],
+    colors: {
+      "editor.background": "#ffffff",
+      "editor.foreground": "#18181b",
+      "editorGutter.background": "#ffffff",
+      "editorLineNumber.foreground": "#a1a1aa",
+      "editorLineNumber.activeForeground": "#52525b",
+      "editor.lineHighlightBackground": "#00000000",
+      "editor.selectionBackground": "#3b82f633",
+      "editorWidget.background": "#ffffff",
+      "editorWidget.border": "#e4e4e7",
+      "editorOverviewRuler.border": "#00000000",
+      "diffEditor.insertedLineBackground": "#10b98114",
+      "diffEditor.insertedTextBackground": "#10b98133",
+      "diffEditor.removedLineBackground": "#ef444414",
+      "diffEditor.removedTextBackground": "#ef444433",
+      "diffEditor.diagonalFill": "#e4e4e7",
+      "diffEditor.unchangedRegionBackground": "#f4f4f5",
+      "diffEditor.unchangedRegionForeground": "#71717a",
+      "diffEditor.unchangedCodeBackground": "#f4f4f5",
+      "scrollbarSlider.background": "#00000014",
+      "scrollbarSlider.hoverBackground": "#00000024",
+      "scrollbarSlider.activeBackground": "#00000033",
+    },
+  });
 
-monaco.editor.defineTheme(DARK_THEME, {
-  base: "vs-dark",
-  inherit: true,
-  rules: [],
-  colors: {
-    "editor.background": "#09090b",
-    "editor.foreground": "#e4e4e7",
-    "editorGutter.background": "#09090b",
-    "editorLineNumber.foreground": "#52525b",
-    "editorLineNumber.activeForeground": "#a1a1aa",
-    "editor.lineHighlightBackground": "#00000000",
-    "editor.selectionBackground": "#3b82f655",
-    "editorWidget.background": "#18181b",
-    "editorWidget.border": "#27272a",
-    "editorOverviewRuler.border": "#00000000",
-    "diffEditor.insertedLineBackground": "#10b9811f",
-    "diffEditor.insertedTextBackground": "#10b98140",
-    "diffEditor.removedLineBackground": "#ef44441f",
-    "diffEditor.removedTextBackground": "#ef444440",
-    "diffEditor.diagonalFill": "#27272a",
-    "diffEditor.unchangedRegionBackground": "#18181b",
-    "diffEditor.unchangedRegionForeground": "#a1a1aa",
-    "diffEditor.unchangedCodeBackground": "#18181b",
-    "scrollbarSlider.background": "#ffffff14",
-    "scrollbarSlider.hoverBackground": "#ffffff24",
-    "scrollbarSlider.activeBackground": "#ffffff33",
-  },
-});
+  monaco.editor.defineTheme(DARK_THEME, {
+    base: "vs-dark",
+    inherit: true,
+    rules: [],
+    colors: {
+      "editor.background": "#09090b",
+      "editor.foreground": "#e4e4e7",
+      "editorGutter.background": "#09090b",
+      "editorLineNumber.foreground": "#52525b",
+      "editorLineNumber.activeForeground": "#a1a1aa",
+      "editor.lineHighlightBackground": "#00000000",
+      "editor.selectionBackground": "#3b82f655",
+      "editorWidget.background": "#18181b",
+      "editorWidget.border": "#27272a",
+      "editorOverviewRuler.border": "#00000000",
+      "diffEditor.insertedLineBackground": "#10b9811f",
+      "diffEditor.insertedTextBackground": "#10b98140",
+      "diffEditor.removedLineBackground": "#ef44441f",
+      "diffEditor.removedTextBackground": "#ef444440",
+      "diffEditor.diagonalFill": "#27272a",
+      "diffEditor.unchangedRegionBackground": "#18181b",
+      "diffEditor.unchangedRegionForeground": "#a1a1aa",
+      "diffEditor.unchangedCodeBackground": "#18181b",
+      "scrollbarSlider.background": "#ffffff14",
+      "scrollbarSlider.hoverBackground": "#ffffff24",
+      "scrollbarSlider.activeBackground": "#ffffff33",
+    },
+  });
+}
+
+/**
+ * Resolves once the editor may be used.
+ *
+ * Skipped under Vitest: `initialize()` builds a service graph around workers and
+ * layout that jsdom does not have, and the component tests below this module
+ * assert DOM, not colour. The promise still resolves there, so a component that
+ * awaits it behaves the same.
+ */
+async function boot(): Promise<void> {
+  const api = new MonacoVscodeApiWrapper({
+    $type: "classic",
+    viewsConfig: { $type: "EditorService" },
+    serviceOverrides: {
+      ...getBaseServiceOverride(),
+      ...getHostServiceOverride(),
+    },
+    // The editor service ships by default and only matters when a VS Code
+    // component asks to open an editor; nothing in this window does, but the
+    // wrapper requires the view config to be explicit.
+    advanced: { loadExtensionServices: false },
+    // Undefined would make the wrapper install its own factory with no loaders,
+    // which overwrites the `MonacoEnvironment` above with one that resolves to
+    // `undefined` URLs. A no-op keeps the worker we already built.
+    monacoWorkerFactory: () => {},
+  });
+  await api.start();
+  // Registers the monarch grammars for the ~50 languages `languageFor` maps.
+  await import("@codingame/monaco-vscode-standalone-languages");
+  defineThemes();
+}
+
+export const ready: Promise<void> =
+  typeof Worker === "undefined" || import.meta.env.MODE === "test"
+    ? Promise.resolve()
+    : boot();
 
 /** `html.dark` is what next-themes toggles; the explorer window inherits it. */
 export function currentThemeName(): string {
@@ -186,15 +179,10 @@ export const BASE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOpt
   quickSuggestions: false,
   suggestOnTriggerCharacters: false,
   /**
-   * Off, because nothing can answer.
-   *
-   * Inlay hints come from a language service, and the explorer deliberately
-   * ships only `editor.worker` (see `MonacoEnvironment` above). With the
-   * default `"on"`, every render posts `provideInlayHints` to a worker that has
-   * no handler for it — measured in the visual harness: opening a `.ts` file
-   * produced `Error: Missing requestHandler or method: provideInlayHints` and
-   * Vite's overlay covered the window. In the packaged app the same failed
-   * request is merely silent, which is not better.
+   * Off while no language service answers for this document. A Go file gets
+   * hints from gopls only once a language client is attached to its model;
+   * leaving it on globally would ask every other language for hints nobody
+   * serves.
    */
   inlayHints: { enabled: "off" },
   // `automaticLayout` is a ResizeObserver under the hood. It is what makes a

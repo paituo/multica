@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { currentThemeName, monaco } from "./monaco-setup";
+import { currentThemeName, monaco, ready } from "./monaco-setup";
 
 /**
  * Point Monaco at the app's theme, and keep it pointed there.
@@ -11,10 +11,17 @@ import { currentThemeName, monaco } from "./monaco-setup";
  */
 export function useMonacoTheme(): void {
   useEffect(() => {
-    const apply = () => monaco.editor.setTheme(currentThemeName());
-    apply();
+    let alive = true;
+    const apply = () => {
+      if (alive) monaco.editor.setTheme(currentThemeName());
+    };
+    // The theme only exists once `defineThemes` has run inside the boot promise.
+    void ready.then(apply);
     const observer = new MutationObserver(apply);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-    return () => observer.disconnect();
+    return () => {
+      alive = false;
+      observer.disconnect();
+    };
   }, []);
 }

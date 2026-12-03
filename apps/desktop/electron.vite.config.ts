@@ -2,7 +2,6 @@ import { resolve } from "path";
 import { defineConfig, externalizeDepsPlugin } from "electron-vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { monacoWithoutLanguageServices } from "./electron.vite.monaco";
 
 export default defineConfig({
   main: {
@@ -25,17 +24,25 @@ export default defineConfig({
       port: Number(process.env.DESKTOP_RENDERER_PORT) || 5173,
       strictPort: true,
     },
-    plugins: [react(), tailwindcss(), monacoWithoutLanguageServices()],
+    plugins: [react(), tailwindcss()],
     resolve: {
-      alias: {
-        "@": resolve("src/renderer/src"),
-      },
+      alias: [
+        { find: "@", replacement: resolve("src/renderer/src") },
+        // `langium` (a mermaid dependency, used by the app's Markdown renderer)
+        // imports `vscode-jsonrpc/lib/common/*`. That path only resolved while
+        // vscode-jsonrpc was 8.x, which had no `exports` map; the language
+        // client hoists 10.x to the root, whose map rejects the deep path. Map
+        // it straight at the file so mermaid keeps building.
+        {
+          find: /^vscode-jsonrpc\/lib\/common\/(.+)$/,
+          replacement: resolve("../../node_modules/vscode-jsonrpc/lib/common/$1"),
+        },
+      ],
       dedupe: ["react", "react-dom", "@tanstack/react-query"],
     },
-    // The plugin above only sees module ids Vite resolves itself, and a
-    // pre-bundled dependency is opaque to it. Monaco has to stay unbundled for
-    // the language services to be dropped from the dev graph as well as from
-    // `build`; production output is unaffected either way.
+    // `monaco-editor` is an alias for `@codingame/monaco-vscode-editor-api`,
+    // whose service graph is initialised once at runtime and cannot be
+    // pre-bundled without duplicating the API singleton.
     optimizeDeps: { exclude: ["monaco-editor"] },
   },
 });
