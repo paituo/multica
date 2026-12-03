@@ -38,6 +38,7 @@ const {
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
+  EXPLORER_SEARCH_CHANNEL,
 } = await import("../shared/explorer-api");
 const { registerExplorerRoots, setupExplorerIpc, unregisterExplorerRoots } = await import("./explorer-ipc");
 
@@ -135,6 +136,7 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_GIT_LOG_CHANNEL,
         EXPLORER_COMMIT_FILES_CHANNEL,
         EXPLORER_REPOS_CHANNEL,
+        EXPLORER_SEARCH_CHANNEL,
       ].sort(),
     );
   });
@@ -728,5 +730,98 @@ describe("a task directory whose checkout is a child", () => {
     expect(
       await call(EXPLORER_LIST_FILES_CHANNEL, "worktree", { repoId: "sub:../../etc" }),
     ).toEqual({ ok: false, reason: "outside-root" });
+  });
+});
+
+describe("explorer:search", () => {
+  type SearchResult = {
+    ok: true;
+    files: {
+      path: string;
+      totalMatches: number;
+      matches: { line: number; column: number; length: number; preview: string }[];
+    }[];
+    scanned: number;
+    truncated: boolean;
+    limitHit: string | null;
+  };
+
+  /** Paths the result reported, for set assertions. */
+  const paths = (result: SearchResult): string[] => result.files.map((file) => file.path).sort();
+
+  it("finds every occurrence and reports its position", async () => {
+    const result = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "export");
+    expect(paths(result)).toEqual(["src/added.ts", "src/app.ts"]);
+    const app = result.files.find((file) => file.path === "src/app.ts");
+    expect(app?.matches[0]).toMatchObject({ line: 1, column: 1, length: 6 });
+    expect(app?.matches[0]?.preview).toBe("export const a = 3;");
+  });
+
+  it("is case-insensitive unless asked otherwise", async () => {
+    const loose = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "EXPORT");
+    expect(paths(loose)).toEqual(["src/added.ts", "src/app.ts"]);
+
+    const strict = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "EXPORT", {
+      matchCase: true,
+    });
+    expect(strict.files).toEqual([]);
+    expect(strict.scanned).toBeGreaterThan(0);
+  });
+
+  it("matches whole words only when the switch is on", async () => {
+    // `a` appears inside `added` and `baseline` too; the switch must drop those.
+    const loose = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "a");
+    expect(loose.files.length).toBeGreaterThanOrEqual(2);
+
+    const strict = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "a", {
+      wholeWord: true,
+    });
+    for (const file of strict.files) {
+      for (const match of file.matches) {
+        const before = match.preview[match.column - 2] ?? " ";
+        const after = match.preview[match.column - 1 + match.length] ?? " ";
+        expect(/\w/.test(before)).toBe(false);
+        expect(/\w/.test(after)).toBe(false);
+      }
+    }
+  });
+
+  it("treats the query literally unless the regex switch is on", async () => {
+    // `a.*3` is a pattern only in regex mode; literally it appears nowhere.
+    const literal = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "a.*3");
+    expect(literal.files).toEqual([]);
+
+    const regex = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "a.*3", {
+      regex: true,
+    });
+    expect(paths(regex)).toEqual(["src/app.ts"]);
+  });
+
+  it("honours the include and exclude globs", async () => {
+    const included = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "one", {
+      include: "**/*.txt",
+    });
+    expect(paths(included)).toEqual(["a.txt"]);
+
+    const excluded = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "export", {
+      exclude: "src/added.ts",
+    });
+    expect(paths(excluded)).toEqual(["src/app.ts"]);
+  });
+
+  it("skips binary files instead of decoding them", async () => {
+    // The PNG fixture contains a NUL byte; searching for the replacement
+    // character's source is not the point — the point is that it never appears.
+    const result = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "PNG");
+    expect(paths(result)).not.toContain("logo.png");
+  });
+
+  it("reports a bad pattern and an empty query as invalid-query", async () => {
+    expect(
+      await call(EXPLORER_SEARCH_CHANNEL, "worktree", "([", { regex: true }),
+    ).toEqual(expect.objectContaining({ ok: false, reason: "invalid-query" }));
+    expect(await call(EXPLORER_SEARCH_CHANNEL, "worktree", "  ")).toEqual(
+      expect.objectContaining({ ok: false, reason: "invalid-query" }),
+    );
   });
 });

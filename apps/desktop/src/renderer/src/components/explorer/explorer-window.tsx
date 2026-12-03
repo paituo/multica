@@ -13,6 +13,7 @@ import {
   ListEnd,
   ListX,
   RefreshCw,
+  Search,
   X,
 } from "@multica/ui/icons";
 import { useAuthStore } from "@multica/core/auth";
@@ -46,6 +47,7 @@ import { ChangesPanel } from "./changes-panel";
 import { DiffView } from "./diff-view";
 import { FilePanel } from "./file-panel";
 import { FileViewer } from "./file-viewer";
+import { SearchPanel } from "./search-panel";
 import { SidebarResizer } from "./sidebar-resizer";
 import { useExplorerStrings, type ExplorerStrings } from "./strings";
 import { FileTimeline } from "./timeline";
@@ -61,7 +63,7 @@ import { TRAFFIC_LIGHT_CLEARANCE } from "../window-toolbar";
  * the search command, none of which belong in a single-task workbench.
  */
 
-type PanelMode = "files" | "changes";
+type PanelMode = "files" | "changes" | "search";
 
 /**
  * Id of the content region the tab strip controls. `aria-controls` needs a
@@ -251,6 +253,10 @@ function ExplorerBody({
       } else if (key === "g") {
         event.preventDefault();
         selectPanel("changes");
+      } else if (key === "f") {
+        // VS Code's `Ctrl+Shift+F`: the search view.
+        event.preventDefault();
+        selectPanel("search");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -303,6 +309,26 @@ function ExplorerBody({
         title: path,
         path,
         repoId,
+      });
+    },
+    [openTab],
+  );
+
+  /**
+   * A search hit. The tab is keyed by path alone, so a second hit in the same
+   * file reuses the tab and only moves the caret — that is what VS Code does,
+   * and it keeps the tab strip from growing one entry per match.
+   */
+  const openMatch = useCallback(
+    (repoId: string, path: string, line: number, column: number) => {
+      openTab({
+        id: explorerTabId("file", path, repoId),
+        kind: "file",
+        title: path,
+        path,
+        repoId,
+        line,
+        column,
       });
     },
     [openTab],
@@ -384,7 +410,7 @@ function ExplorerBody({
             )}
             <div className="flex items-center justify-between px-3 py-2">
               <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                {panel === "files" ? strings.files : strings.changes}
+                {panel === "files" ? strings.files : panel === "search" ? strings.search : strings.changes}
               </span>
               <span className="truncate pl-2 text-[11px] text-muted-foreground/70" title={rootInfo?.label}>
                 {rootInfo?.label ?? ""}
@@ -459,6 +485,21 @@ function ExplorerBody({
                         selected={activeChange}
                         onOpenDiff={openDiff}
                         onOpenCommitFile={openCommitDiff}
+                        strings={strings}
+                      />
+                    )}
+                  </div>
+                  <div
+                    className={panel === "search" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+                    data-explorer-panel="search"
+                  >
+                    {mountedPanels.includes("search") && (
+                      <SearchPanel
+                        target={target}
+                        repos={repos}
+                        pending={reposPending}
+                        error={reposError}
+                        onOpenMatch={openMatch}
                         strings={strings}
                       />
                     )}
@@ -548,6 +589,8 @@ function ExplorerTabPane({
           target={target}
           repoId={tab.repoId ?? null}
           path={tab.path ?? ""}
+          revealLine={tab.line ?? null}
+          revealColumn={tab.column ?? null}
           refreshToken={token}
           visible={visible}
           strings={strings}
@@ -847,13 +890,23 @@ function ExplorerTabBar({
                 }
               }}
               className={[
-                "group flex h-7 max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md pl-2 pr-1 text-[12px]",
+                "group relative flex h-7 max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md pl-2 pr-1 text-[12px]",
                 "outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                // The active tab used to differ from the strip only by a 1 px
+                // ring and a barely-lighter fill, which read as "nothing is
+                // selected" on a light theme. A primary bar along the top edge
+                // is the cue VS Code uses and needs no colour judgement.
                 active
                   ? "bg-background text-foreground shadow-sm ring-1 ring-border"
-                  : "text-muted-foreground hover:bg-accent/60",
+                  : "text-muted-foreground/80 hover:bg-accent/60 hover:text-foreground",
               ].join(" ")}
             >
+              {active && (
+                <span
+                  className="pointer-events-none absolute inset-x-1 top-0 h-[2px] rounded-full bg-primary"
+                  aria-hidden="true"
+                />
+              )}
               {tab.kind === "diff" ? (
                 <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
               ) : tab.kind === "file" ? (
@@ -944,6 +997,13 @@ function ExplorerRail({
         onClick={() => onChange("files")}
       >
         <FileText className="size-4" aria-hidden="true" />
+      </RailButton>
+      <RailButton
+        active={panel === "search"}
+        label={strings.search}
+        onClick={() => onChange("search")}
+      >
+        <Search className="size-4" aria-hidden="true" />
       </RailButton>
       <RailButton
         active={panel === "changes"}

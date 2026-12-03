@@ -14,6 +14,7 @@ import {
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
+  EXPLORER_SEARCH_CHANNEL,
   type ExplorerChangeSet,
   type ExplorerCommit,
   type ExplorerFailure,
@@ -24,6 +25,9 @@ import {
   type ExplorerRepoEntry,
   type ExplorerResult,
   type ExplorerRootInfo,
+  type ExplorerSearchFile,
+  type ExplorerSearchMatch,
+  type ExplorerSearchResult,
   type ExplorerTarget,
 } from "../shared/explorer-api";
 import {
@@ -63,7 +67,16 @@ export function unregisterExplorerRoots(webContentsId: number): void {
   rootsByWindow.delete(webContentsId);
 }
 
-const MAX_LISTED_FILES = 5_000;
+/**
+ * Ceiling for `listFiles`.
+ *
+ * This is the tree's whole model, so it has to clear a real monorepo: the
+ * checkout this was measured on holds 11 505 tracked files, and the old 5 000
+ * cap silently hid `apps/`'s siblings — the tree looked truncated for no reason
+ * the reader could see. 20 000 paths is ~1.5 MB of JSON, which one IPC message
+ * carries comfortably; the tree virtualises by expansion, so it costs no DOM.
+ */
+const MAX_LISTED_FILES = 20_000;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const BINARY_SNIFF_BYTES = 8_192;
 /**
@@ -75,6 +88,21 @@ const BINARY_SNIFF_BYTES = 8_192;
 const MAX_BYTES_BYTES = 32 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 20_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+
+/**
+ * Search ceilings.
+ *
+ * The walk is synchronous-by-file and the whole result crosses one IPC message,
+ * so the numbers are a memory/latency bound rather than a policy: 2 000 hits is
+ * already more rows than anyone scrolls, and 200 files is what VS Code shows
+ * before its "open in editor" hint.
+ */
+const MAX_SEARCH_RESULT_FILES = 200;
+const MAX_SEARCH_MATCHES = 2_000;
+const MAX_SEARCH_MATCHES_PER_FILE = 200;
+/** Files above this are skipped: a bundle or a lockfile is never what is meant. */
+const MAX_SEARCH_FILE_BYTES = 1024 * 1024;
+const SEARCH_CONCURRENCY = 8;
 
 /**
  * Extension → MIME for the kinds `readFileBytes` serves. Deliberately a table
@@ -576,6 +604,190 @@ async function listFilesFromDisk(root: string): Promise<{ files: string[]; trunc
   files.sort();
   const truncated = files.length > MAX_LISTED_FILES;
   return { files: truncated ? files.slice(0, MAX_LISTED_FILES) : files, truncated };
+}
+
+// --- full-text search -----------------------------------------------------
+
+/**
+ * Paths a search reads.
+ *
+ * `git ls-files` gives the ignored-file filtering for free and is the right
+ * list for a checkout; a plain task directory falls back to the walk. Unlike
+ * `listFiles` this does not cap at `MAX_LISTED_FILES`: the search applies its
+ * own, much smaller, result ceiling and cutting the candidate list first would
+ * silently make some files unsearchable.
+ */
+async function searchablePaths(root: string): Promise<string[]> {
+  try {
+    const stdout = await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    return stdout.split("\0").filter(Boolean);
+  } catch {
+    return (await listFilesFromDisk(root)).files;
+  }
+}
+
+/** `**` / `*` / `?` → a regex fragment; everything else is taken literally. */
+function globFragment(glob: string): string {
+  let out = "";
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index];
+    if (char === "*") {
+      if (glob[index + 1] === "*") {
+        index += 1;
+        // `**/` also matches "no directory at all", as it does in VS Code.
+        if (glob[index + 1] === "/") {
+          index += 1;
+          out += "(?:.*/)?";
+        } else {
+          out += ".*";
+        }
+      } else {
+        out += "[^/]*";
+      }
+    } else if (char === "?") {
+      out += "[^/]";
+    } else if ("\\^$.|+()[]{}".includes(char)) {
+      out += `\\${char}`;
+    } else {
+      out += char;
+    }
+  }
+  return out;
+}
+
+/**
+ * Comma-separated globs → one matcher, or null when the box is empty.
+ *
+ * A pattern without a slash also matches at any depth, which is what `*.ts`
+ * means in VS Code's include box; one with a slash is anchored at the root.
+ */
+function globListMatcher(list: string | undefined): RegExp | null {
+  if (!list) return null;
+  const patterns = list
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (patterns.length === 0) return null;
+  const sources = patterns.map((pattern) => {
+    const body = globFragment(pattern);
+    return pattern.includes("/") ? body : `(?:.*/)?${body}`;
+  });
+  return new RegExp(`^(?:${sources.join("|")})$`);
+}
+
+/**
+ * Text search over one repository.
+ *
+ * Deliberately not ripgrep: the desktop app ships no `rg` binary, and spawning
+ * one would mean a second thing to install on a Windows box that already has
+ * `git`. Reading files in Node is slower, so the ceilings above bound it — the
+ * result of a search is a list of places to look, not an index.
+ */
+async function searchInRoot(
+  root: string,
+  query: string,
+  options: {
+    matchCase?: boolean;
+    wholeWord?: boolean;
+    regex?: boolean;
+    include?: string;
+    exclude?: string;
+  },
+): Promise<ExplorerSearchResult> {
+  const body = options.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const source = options.wholeWord ? `\\b(?:${body})\\b` : body;
+  const matcher = new RegExp(source, options.matchCase ? "g" : "gi");
+
+  const include = globListMatcher(options.include);
+  const exclude = globListMatcher(options.exclude);
+  const candidates = (await searchablePaths(root)).filter((path) => {
+    if (include && !include.test(path)) return false;
+    if (exclude && exclude.test(path)) return false;
+    return true;
+  });
+
+  const files: ExplorerSearchFile[] = [];
+  let scanned = 0;
+  let totalMatches = 0;
+  let limitHit: ExplorerSearchResult["limitHit"] = null;
+  let skippedOversize = false;
+  let cursor = 0;
+
+  /**
+   * Bounded pool instead of `Promise.all` over 12 000 paths: the walk is I/O
+   * bound, and 8 concurrent reads keeps a spinning disk busy without opening
+   * thousands of descriptors.
+   *
+   * The three exits are checked at the top of every iteration, so a worker
+   * returns as soon as the shared budget is spent — the results already
+   * collected stay valid.
+   */
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (limitHit !== null) return;
+      const relative = candidates[cursor];
+      cursor += 1;
+      if (relative === undefined) return;
+
+      const absolute = await resolveInside(root, relative);
+      if (typeof absolute !== "string") continue;
+
+      let buffer: Buffer;
+      try {
+        const info = await stat(absolute);
+        if (!info.isFile()) continue;
+        if (info.size > MAX_SEARCH_FILE_BYTES) {
+          skippedOversize = true;
+          continue;
+        }
+        buffer = await readFile(absolute);
+      } catch {
+        // Deleted between listing and reading, or unreadable: not a result.
+        continue;
+      }
+      scanned += 1;
+      // A NUL in the first block is the same binary signal `readFile` uses;
+      // decoding one as UTF-8 would fill the previews with replacement chars.
+      if (buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0)) continue;
+
+      const lines = buffer.toString("utf8").split(/\r?\n/);
+      const matches: ExplorerSearchMatch[] = [];
+      let fileMatches = 0;
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index] ?? "";
+        matcher.lastIndex = 0;
+        let hit: RegExpExecArray | null;
+        while ((hit = matcher.exec(line)) !== null) {
+          fileMatches += 1;
+          totalMatches += 1;
+          if (matches.length < MAX_SEARCH_MATCHES_PER_FILE) {
+            matches.push({
+              line: index + 1,
+              column: hit.index + 1,
+              length: hit[0].length,
+              preview: line.slice(0, 400),
+            });
+          }
+          // A zero-width match (e.g. `^` under the regex switch) would loop
+          // forever: `lastIndex` must advance.
+          if (hit[0].length === 0) matcher.lastIndex += 1;
+          if (totalMatches >= MAX_SEARCH_MATCHES) break;
+        }
+        if (totalMatches >= MAX_SEARCH_MATCHES) break;
+      }
+
+      if (fileMatches > 0) files.push({ path: relative, matches, totalMatches: fileMatches });
+      if (totalMatches >= MAX_SEARCH_MATCHES) limitHit = "matches";
+      else if (files.length >= MAX_SEARCH_RESULT_FILES) limitHit = "files";
+    }
+  };
+
+  const workers = Math.max(1, Math.min(SEARCH_CONCURRENCY, candidates.length));
+  await Promise.all(Array.from({ length: workers }, worker));
+
+  files.sort((left, right) => left.path.localeCompare(right.path));
+  if (limitHit === null && skippedOversize) limitHit = "file-size";
+  return { files, scanned, limitHit, truncated: limitHit !== null };
 }
 
 /**
@@ -1171,6 +1383,48 @@ export function setupExplorerIpc(): void {
       try {
         return ok({ repos: await collectRepos(resolved.root) });
       } catch (error) {
+        if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
+        return failure("failed", error instanceof Error ? error.message : undefined);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    EXPLORER_SEARCH_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      query: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<ExplorerSearchResult>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      if (typeof query !== "string" || query.trim().length === 0) return failure("invalid-query");
+
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
+      if ("ok" in resolved) return resolved;
+
+      const settings = (options ?? {}) as Record<string, unknown>;
+      const text = (key: string): string | undefined => {
+        const value = settings[key];
+        return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+      };
+
+      try {
+        return ok(
+          await searchInRoot(resolved.root, query, {
+            matchCase: settings.matchCase === true,
+            wholeWord: settings.wholeWord === true,
+            regex: settings.regex === true,
+            include: text("include"),
+            exclude: text("exclude"),
+          }),
+        );
+      } catch (error) {
+        // A bad pattern is the reader's typo, not a broken installation: it gets
+        // its own reason so the panel can say "invalid regular expression"
+        // instead of "failed to load".
+        if (error instanceof SyntaxError) return failure("invalid-query", error.message);
         if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
         return failure("failed", error instanceof Error ? error.message : undefined);
       }

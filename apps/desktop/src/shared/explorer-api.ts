@@ -20,6 +20,7 @@ export const EXPLORER_FILE_HISTORY_CHANNEL = "explorer:file-history";
 export const EXPLORER_GIT_LOG_CHANNEL = "explorer:git-log";
 export const EXPLORER_COMMIT_FILES_CHANNEL = "explorer:commit-files";
 export const EXPLORER_REPOS_CHANNEL = "explorer:repos";
+export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
 
 /** Which root a request is addressed to. */
 export type ExplorerTarget = "worktree" | "project";
@@ -46,6 +47,8 @@ export type ExplorerFailureReason =
   | "not-a-directory"
   /** `readFileBytes` only: the file is beyond the single-message size ceiling. */
   | "too-large"
+  /** `search` only: the request could not be turned into a matcher. */
+  | "invalid-query"
   | "failed";
 
 export type ExplorerFailure = { ok: false; reason: ExplorerFailureReason; message?: string };
@@ -215,6 +218,18 @@ export type ExplorerApi = {
    * is one, otherwise the repositories found directly under it.
    */
   repos: (target: ExplorerTarget) => Promise<ExplorerResult<{ repos: ExplorerRepoEntry[] }>>;
+  /**
+   * Full-text search across one repository (or the target root).
+   *
+   * Read-only: results are positions, never edits. Replacing on disk is a
+   * separate decision with its own confirmation flow, so it is deliberately not
+   * part of this channel.
+   */
+  search: (
+    target: ExplorerTarget,
+    query: string,
+    options?: ExplorerSearchOptions,
+  ) => Promise<ExplorerResult<ExplorerSearchResult>>;
 };
 
 /**
@@ -262,4 +277,51 @@ export type ExplorerRepoEntry = {
   pending: number | null;
   /** Submodules that have not been checked out yet report false. */
   initialized: boolean;
+};
+
+/**
+ * Search switches, mirroring VS Code's search view one for one: `matchCase`
+ * (Aa), `wholeWord` (ab), `regex` (.*) and the two glob boxes.
+ *
+ * `include` / `exclude` are comma-separated glob lists as the reader types them
+ * in VS Code's "files to include"/"files to exclude" inputs (`src/**\/*.ts,
+ * !**\/*.test.ts`). They are applied to repository-relative POSIX paths.
+ */
+export type ExplorerSearchOptions = {
+  matchCase?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  include?: string;
+  exclude?: string;
+} & ExplorerRepoOptions;
+
+/** One occurrence inside a line. Columns are 1-based, in UTF-16 units. */
+export type ExplorerSearchMatch = {
+  line: number;
+  column: number;
+  /** Match length, for highlighting the hit inside `preview`. */
+  length: number;
+  /** The whole line, trimmed only at its ends. */
+  preview: string;
+};
+
+export type ExplorerSearchFile = {
+  path: string;
+  /** Matches kept for this file; capped by the per-file ceiling. */
+  matches: ExplorerSearchMatch[];
+  /** Every match found in the file, even when `matches` was capped. */
+  totalMatches: number;
+};
+
+export type ExplorerSearchResult = {
+  files: ExplorerSearchFile[];
+  /** Files whose contents were actually read. */
+  scanned: number;
+  /**
+   * What stopped the walk early, when something did. `null` means the whole
+   * repository was searched and the counts are complete.
+   */
+  limitHit: "files" | "matches" | "file-size" | null;
+  /** True when the result was cut short at all (any of the three ceilings). */
+  truncated: boolean;
 };

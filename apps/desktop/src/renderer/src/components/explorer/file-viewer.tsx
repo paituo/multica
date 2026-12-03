@@ -57,6 +57,8 @@ export function FileViewer({
   target,
   repoId = null,
   path,
+  revealLine = null,
+  revealColumn = null,
   refreshToken,
   visible,
   strings,
@@ -65,6 +67,12 @@ export function FileViewer({
   /** Repository the file lives in; `null` for the target root itself. */
   repoId?: string | null;
   path: string;
+  /**
+   * Caret position to jump to, 1-based, from a search hit. Null for a plain
+   * open, which must not move the reader's caret.
+   */
+  revealLine?: number | null;
+  revealColumn?: number | null;
   refreshToken: number;
   /**
    * False while this tab is in the background (`display: none`). Monaco cannot
@@ -248,6 +256,27 @@ export function FileViewer({
     previous?.dispose();
     if (previous) editor.setScrollTop(scrollTop);
   }, [text, language, path]);
+
+  /**
+   * Jump to a search hit.
+   *
+   * Keyed by path + position so a silent refresh (window focus, manual
+   * refresh) does not yank the reader back to the hit they already navigated
+   * away from — and so clicking a second hit in the same file does move.
+   */
+  const revealedKey = useRef<string | null>(null);
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || text === null || revealLine === null || revealLine <= 0) return;
+    const key = `${path}\u0000${revealLine}\u0000${revealColumn ?? 1}`;
+    if (revealedKey.current === key) return;
+    revealedKey.current = key;
+    const lineCount = editor.getModel()?.getLineCount() ?? revealLine;
+    const line = Math.min(revealLine, lineCount);
+    editor.revealLineInCenter(line);
+    editor.setPosition({ lineNumber: line, column: Math.max(1, revealColumn ?? 1) });
+    editor.focus();
+  }, [text, path, revealLine, revealColumn]);
 
   // Options are pushed, never re-created: `updateOptions` keeps the scroll
   // position and the find widget alive. This also covers the case where the

@@ -33,6 +33,15 @@ export type ExplorerTab = {
    * and for tabs restored from before repositories were listed.
    */
   repoId?: string | null;
+  /**
+   * Where to put the caret when the tab is (re)opened, 1-based.
+   *
+   * A file is one tab no matter how many hits point at it, so opening a second
+   * search result in the same file updates these instead of creating a tab: the
+   * identity is the path, the position is a transient cursor.
+   */
+  line?: number;
+  column?: number;
 };
 
 export const TASK_TAB_ID = "task";
@@ -65,8 +74,18 @@ export const useExplorerTabs = create<ExplorerTabsState>((set) => ({
   activeId: TASK_TAB_ID,
   open: (tab) =>
     set((state) => {
-      if (state.tabs.some((item) => item.id === tab.id)) {
-        return { activeId: tab.id };
+      const existing = state.tabs.find((item) => item.id === tab.id);
+      if (existing) {
+        // Opening a hit in a file that is already open only moves the caret.
+        // `tab.line !== undefined` is what distinguishes "jump here" from the
+        // plain "open this file" that must not reset a reader's scroll.
+        if (tab.line === undefined) return { activeId: tab.id };
+        return {
+          activeId: tab.id,
+          tabs: state.tabs.map((item) =>
+            item.id === tab.id ? { ...item, line: tab.line, column: tab.column } : item,
+          ),
+        };
       }
       return { tabs: [...state.tabs, tab], activeId: tab.id };
     }),
@@ -128,6 +147,8 @@ function isTab(value: unknown): value is ExplorerTab {
   }
   if (tab.kind !== "task" && typeof tab.path !== "string") return false;
   if (tab.repoId !== undefined && tab.repoId !== null && typeof tab.repoId !== "string") return false;
+  if (tab.line !== undefined && typeof tab.line !== "number") return false;
+  if (tab.column !== undefined && typeof tab.column !== "number") return false;
   return true;
 }
 

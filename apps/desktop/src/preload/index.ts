@@ -34,6 +34,7 @@ import {
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
+  EXPLORER_SEARCH_CHANNEL,
   type ExplorerApi,
   type ExplorerCommit,
   type ExplorerFileBytes,
@@ -44,6 +45,8 @@ import {
   type ExplorerRepoOptions,
   type ExplorerResult,
   type ExplorerRootInfo,
+  type ExplorerSearchOptions,
+  type ExplorerSearchResult,
   type ExplorerTarget,
 } from "../shared/explorer-api";
 import {
@@ -477,6 +480,12 @@ const desktopAPI = {
       ipcRenderer.invoke(EXPLORER_COMMIT_FILES_CHANNEL, target, rev, options),
     repos: (target: ExplorerTarget): Promise<ExplorerResult<{ repos: ExplorerRepoEntry[] }>> =>
       ipcRenderer.invoke(EXPLORER_REPOS_CHANNEL, target),
+    search: (
+      target: ExplorerTarget,
+      query: string,
+      options?: ExplorerSearchOptions,
+    ): Promise<ExplorerResult<ExplorerSearchResult>> =>
+      ipcRenderer.invoke(EXPLORER_SEARCH_CHANNEL, target, query, options),
   } satisfies ExplorerApi,
   /** Tell main which workspace this main window shows (null while none). */
   reportWindowWorkspace: (workspaceSlug: string | null) =>
