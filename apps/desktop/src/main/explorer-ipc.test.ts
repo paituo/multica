@@ -42,6 +42,7 @@ const {
   EXPLORER_GIT_STATUS_CHANNEL,
   EXPLORER_LIST_FILES_CHANNEL,
   EXPLORER_READ_BYTES_CHANNEL,
+  EXPLORER_READ_EXTERNAL_CHANNEL,
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
@@ -138,6 +139,7 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_LIST_FILES_CHANNEL,
         EXPLORER_READ_FILE_CHANNEL,
         EXPLORER_READ_BYTES_CHANNEL,
+        EXPLORER_READ_EXTERNAL_CHANNEL,
         EXPLORER_GIT_STATUS_CHANNEL,
         EXPLORER_FILE_PAIR_CHANNEL,
         EXPLORER_FILE_PAIR_AT_CHANNEL,
@@ -582,6 +584,49 @@ describe("explorer:repos", () => {
       pending: 2,
       initialized: true,
     });
+  });
+});
+
+describe("explorer:read-external", () => {
+  type External = {
+    ok: true;
+    file: { path: string; origin: string; content: { kind: string; text?: string } };
+  };
+
+  it("accepts an absolute path inside the window's own root", async () => {
+    const result = await call<External>(EXPLORER_READ_EXTERNAL_CHANNEL, join(repo, "a.txt"));
+    expect(result).toMatchObject({
+      ok: true,
+      file: { origin: "worktree", content: { kind: "text", text: "one\ntwo\n" } },
+    });
+    expect(result.file.path).toBe(join(repo, "a.txt"));
+  });
+
+  it("refuses an absolute path outside every whitelisted root", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "explorer-external-outside-"));
+    writeFileSync(join(outside, "secret.go"), "package secret\n");
+    try {
+      const result = await call<{ ok: false; reason: string }>(
+        EXPLORER_READ_EXTERNAL_CHANNEL,
+        join(outside, "secret.go"),
+      );
+      expect(result).toMatchObject({ ok: false, reason: "outside-root" });
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a relative path, which is what every other channel takes", async () => {
+    const result = await call<{ ok: false; reason: string }>(EXPLORER_READ_EXTERNAL_CHANNEL, "a.txt");
+    expect(result).toMatchObject({ ok: false, reason: "outside-root" });
+  });
+
+  it("denies a non-source file even inside the root", async () => {
+    const result = await call<{ ok: false; reason: string }>(
+      EXPLORER_READ_EXTERNAL_CHANNEL,
+      join(repo, "logo.png"),
+    );
+    expect(result).toMatchObject({ ok: false, reason: "denied" });
   });
 });
 

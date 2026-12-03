@@ -8,7 +8,7 @@ import {
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
 import { Markdown } from "@multica/ui/markdown";
-import type { ExplorerTarget } from "../../../../shared/explorer-api";
+import type { ExplorerExternalOrigin, ExplorerTarget } from "../../../../shared/explorer-api";
 import { DEFAULT_CODE_FONT_SIZE, useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
 import { CodeToolbar } from "./code-toolbar";
 import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
@@ -57,6 +57,7 @@ export function FileViewer({
   target,
   repoId = null,
   path,
+  external = null,
   revealLine = null,
   revealColumn = null,
   refreshToken,
@@ -67,6 +68,12 @@ export function FileViewer({
   /** Repository the file lives in; `null` for the target root itself. */
   repoId?: string | null;
   path: string;
+  /**
+   * Set when the file came from outside the task directory — the standard
+   * library or a module, reached by a symbol jump. `path` is then absolute and
+   * is read through `readExternal` instead of `readFile`.
+   */
+  external?: { origin: ExplorerExternalOrigin } | null;
   /**
    * Caret position to jump to, 1-based, from a search hit. Null for a plain
    * open, which must not move the reader's caret.
@@ -195,16 +202,27 @@ export function FileViewer({
     // until the new text arrives, and its scroll position survives the swap.
     setState((previous) => (previous.status === "text" ? previous : { status: "loading" }));
 
-    void window.desktopAPI.explorer.readFile(target, path, { repoId }).then((result) => {
+    // An external file is addressed by absolute path because that is all the
+    // symbol jump knows; the main process decides whether it may be read.
+    const request = external
+      ? window.desktopAPI.explorer.readExternal(path)
+      : window.desktopAPI.explorer.readFile(target, path, { repoId });
+
+    void request.then((result) => {
       if (cancelled) return;
       if (!result.ok) {
-        setState({
-          status: "error",
-          message: result.reason === "outside-root" ? strings.outsideRoot : strings.loadFailed,
-        });
+        const message =
+          result.reason === "outside-root"
+            ? strings.outsideRoot
+            : result.reason === "denied"
+              ? strings.externalDenied
+              : strings.loadFailed;
+        setState({ status: "error", message });
         return;
       }
-      const content = result.content;
+      // The two channels answer with different envelopes (the external one also
+      // carries the file's provenance); the content inside is the same shape.
+      const content = "file" in result ? result.file.content : result.content;
       if (content.kind === "text") {
         setState({ status: "text", text: content.text });
         return;
@@ -218,7 +236,7 @@ export function FileViewer({
     return () => {
       cancelled = true;
     };
-  }, [target, repoId, path, refreshToken, strings, media]);
+  }, [target, repoId, path, external, refreshToken, strings, media]);
 
   useMonacoTheme();
   useCtrlWheelZoom(hostRef, zoomCode, hasText && !previewing);

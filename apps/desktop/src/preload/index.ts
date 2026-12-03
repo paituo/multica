@@ -32,6 +32,7 @@ import {
   EXPLORER_LIST_FILES_CHANNEL,
   EXPLORER_OPEN_CHANNEL,
   EXPLORER_READ_BYTES_CHANNEL,
+  EXPLORER_READ_EXTERNAL_CHANNEL,
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
@@ -39,6 +40,7 @@ import {
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerApi,
   type ExplorerCommit,
+  type ExplorerExternalFile,
   type ExplorerFileBytes,
   type ExplorerFileContent,
   type ExplorerFileEntry,
@@ -447,6 +449,13 @@ const desktopAPI = {
       options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ file: ExplorerFileBytes }>> =>
       ipcRenderer.invoke(EXPLORER_READ_BYTES_CHANNEL, target, path, options),
+    /**
+     * Absolute-path read, for symbol jumps into the standard library or a
+     * module. Whitelisted in the main process: the checkout, `$GOROOT`,
+     * `$GOMODCACHE` — and source files only.
+     */
+    readExternal: (path: string): Promise<ExplorerResult<{ file: ExplorerExternalFile }>> =>
+      ipcRenderer.invoke(EXPLORER_READ_EXTERNAL_CHANNEL, path),
     gitStatus: (target: ExplorerTarget, options?: ExplorerRepoOptions) =>
       ipcRenderer.invoke(EXPLORER_GIT_STATUS_CHANNEL, target, options),
     filePair: (

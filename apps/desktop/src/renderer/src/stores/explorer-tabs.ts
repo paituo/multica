@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { ExplorerExternalOrigin } from "../../../shared/explorer-api";
 
 /**
  * Tab state for one explorer window.
@@ -13,8 +14,14 @@ import { create } from "zustand";
  * `commit` is a diff between a file at one commit and the same file at its
  * parent — what the timeline opens when a revision is clicked. It is a separate
  * kind because the two sides come from git objects, not from the working tree.
+ *
+ * `external` is a file outside the task directory — the standard library or a
+ * module — opened by a symbol jump. It is a separate kind rather than a `file`
+ * with a flag because none of the file commands apply to it: no path relative
+ * to the root, no diff, no row in the file tree, nothing to show in the OS file
+ * manager under the task's name.
  */
-export type ExplorerTabKind = "task" | "file" | "diff" | "commit";
+export type ExplorerTabKind = "task" | "file" | "diff" | "commit" | "external";
 
 export type ExplorerTab = {
   id: string;
@@ -23,9 +30,15 @@ export type ExplorerTab = {
   /**
    * Relative path inside the target root; absent for the task tab. A `commit`
    * tab encodes `<path>\u0000<rev>`, the same NUL convention `diff` uses for its
-   * base commit.
+   * base commit. An `external` tab stores the absolute path here: that is the
+   * key the external channel takes back.
    */
   path?: string;
+  /**
+   * Where an `external` tab's file came from — what the `[标准库]` / `[依赖]`
+   * badge is drawn from. Absent on every other kind.
+   */
+  external?: { origin: ExplorerExternalOrigin };
   /**
    * Repository the path belongs to (`ExplorerRepoEntry.id`), because a task
    * directory can hold several checkouts and the same relative path may exist
@@ -47,7 +60,7 @@ export type ExplorerTab = {
 export const TASK_TAB_ID = "task";
 
 export function explorerTabId(
-  kind: "file" | "diff" | "commit",
+  kind: "file" | "diff" | "commit" | "external",
   path: string,
   repoId: string | null = null,
 ): string {
@@ -151,10 +164,22 @@ function isTab(value: unknown): value is ExplorerTab {
   if (!value || typeof value !== "object") return false;
   const tab = value as Record<string, unknown>;
   if (typeof tab.id !== "string" || typeof tab.title !== "string") return false;
-  if (tab.kind !== "task" && tab.kind !== "file" && tab.kind !== "diff" && tab.kind !== "commit") {
+  if (
+    tab.kind !== "task" &&
+    tab.kind !== "file" &&
+    tab.kind !== "diff" &&
+    tab.kind !== "commit" &&
+    tab.kind !== "external"
+  ) {
     return false;
   }
   if (tab.kind !== "task" && typeof tab.path !== "string") return false;
+  if (tab.kind === "external") {
+    // Restoring an external tab without its origin would render a tab that
+    // cannot say where it came from; drop it instead of guessing.
+    const origin = (tab.external as { origin?: unknown } | undefined)?.origin;
+    if (origin !== "worktree" && origin !== "stdlib" && origin !== "module") return false;
+  }
   if (tab.repoId !== undefined && tab.repoId !== null && typeof tab.repoId !== "string") return false;
   if (tab.line !== undefined && typeof tab.line !== "number") return false;
   if (tab.column !== undefined && typeof tab.column !== "number") return false;

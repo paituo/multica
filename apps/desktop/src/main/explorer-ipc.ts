@@ -12,6 +12,7 @@ import {
   EXPLORER_GIT_STATUS_CHANNEL,
   EXPLORER_LIST_FILES_CHANNEL,
   EXPLORER_READ_BYTES_CHANNEL,
+  EXPLORER_READ_EXTERNAL_CHANNEL,
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
@@ -19,6 +20,7 @@ import {
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerChangeSet,
   type ExplorerCommit,
+  type ExplorerExternalFile,
   type ExplorerFailure,
   type ExplorerFileBytes,
   type ExplorerFileContent,
@@ -40,6 +42,7 @@ import {
   parseSubmoduleStatus,
 } from "./explorer-git-parse";
 import { existingDirectory, failure, resolveInside } from "./explorer-paths";
+import { discoverGoRoots, readExternalFile } from "./explorer-external";
 
 /**
  * Filesystem and git access for task explorer windows.
@@ -1455,6 +1458,26 @@ export function setupExplorerIpc(): void {
       const inside = await resolveInside(resolved.root, path);
       if (typeof inside !== "string") return inside;
       return ok({ absolutePath: inside });
+    },
+  );
+
+  /**
+   * The one channel that takes an absolute path.
+   *
+   * Its callers are symbol jumps, so the path arrives from gopls rather than
+   * from the renderer's own state — which is why it cannot be addressed against
+   * a root the way everything else is. `readExternalFile` validates instead:
+   * three whitelisted roots, lexical and realpath containment, and a source
+   * extension allowlist. The window's roots still come from `rootsForWindow`,
+   * so a window can never widen the set for itself.
+   */
+  ipcMain.handle(
+    EXPLORER_READ_EXTERNAL_CHANNEL,
+    async (event, path: unknown): Promise<ExplorerResult<{ file: ExplorerExternalFile }>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const goRoots = await discoverGoRoots();
+      return readExternalFile(path, [roots.worktree, roots.project], goRoots);
     },
   );
 

@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  BookOpen,
   Copy,
   ExternalLink,
   FileText,
@@ -15,6 +16,7 @@ import {
   ListEnd,
   ListX,
   LocateFixed,
+  Package,
   RefreshCw,
   Search,
   X,
@@ -422,6 +424,13 @@ function ExplorerBody({
 
   const copyTabPath = useCallback(
     async (tab: ExplorerTab) => {
+      // An external tab already holds the absolute path — the main process sent
+      // it — so it is copied directly. Asking `absolutePath` for it would be
+      // refused, correctly: that channel only resolves paths inside the root.
+      if (tab.kind === "external") {
+        await writeClipboard(tab.path ?? "");
+        return;
+      }
       const path = tabRelativePath(tab);
       if (!path) return;
       // The absolute form only exists in the main process, which also means a
@@ -430,11 +439,7 @@ function ExplorerBody({
         repoId: tab.repoId ?? null,
       });
       if (!result.ok) return;
-      try {
-        await navigator.clipboard.writeText(result.absolutePath);
-      } catch {
-        // Clipboard denied (rare, and only when the window lost focus mid-click).
-      }
+      await writeClipboard(result.absolutePath);
     },
     [target],
   );
@@ -724,6 +729,23 @@ function ExplorerTabPane({
           visible={visible}
           strings={strings}
         />
+      ) : tab.kind === "external" ? (
+        /*
+         * A jumped-to file from the standard library or a module. `path` is
+         * absolute here, and the viewer switches to the external channel — the
+         * ordinary one would reject it as `outside-root`, which is the whole
+         * point of keeping the two apart.
+         */
+        <FileViewer
+          target={target}
+          path={tab.path ?? ""}
+          external={tab.external ?? null}
+          revealLine={tab.line ?? null}
+          revealColumn={tab.column ?? null}
+          refreshToken={token}
+          visible={visible}
+          strings={strings}
+        />
       ) : tab.kind === "commit" ? (
         <CommitDiffPane
           target={target}
@@ -910,6 +932,22 @@ function baseName(path: string): string {
   return index >= 0 ? path.slice(index + 1) : path;
 }
 
+/** `[标准库]` / `[依赖]`, or nothing for a file inside the task. */
+function externalBadge(tab: ExplorerTab, strings: ExplorerStrings): string | null {
+  if (tab.external?.origin === "stdlib") return strings.externalStdlib;
+  if (tab.external?.origin === "module") return strings.externalModule;
+  return null;
+}
+
+/** Clipboard writes fail silently when the window lost focus mid-click. */
+async function writeClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Nothing to do: the command is a convenience, not a state change.
+  }
+}
+
 /**
  * Multi-row tab strip.
  *
@@ -1011,6 +1049,13 @@ function ExplorerTabBar({
           // The task tab is a view of the whole directory, not a file: nothing
           // that needs a path — copying, revealing, showing on disk — applies.
           const hasPath = Boolean(tab.path);
+          const badge = externalBadge(tab, strings);
+          /**
+           * Whether the path means something *inside* the task. An external tab
+           * carries an absolute path to the Go installation, which the file
+           * tree, the SCM view and the OS "reveal" command have no relation to.
+           */
+          const inTask = hasPath && tab.kind !== "external";
           // Only a working-tree diff has a row in the Source Control view; a
           // commit diff may be for a file that is not currently modified.
           const inChanges = hasPath && tab.kind === "diff";
@@ -1058,8 +1103,24 @@ function ExplorerTabBar({
                 <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
               ) : tab.kind === "file" ? (
                 <FileText className="size-3.5 shrink-0" aria-hidden="true" />
+              ) : tab.kind === "external" ? (
+                tab.external?.origin === "module" ? (
+                  <Package className="size-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <BookOpen className="size-3.5 shrink-0" aria-hidden="true" />
+                )
               ) : (
                 <FolderMark />
+              )}
+              {/*
+                Provenance, not decoration: a jumped-to file has no row in the
+                tree and no diff, so the only thing distinguishing it from the
+                task's own source is this badge.
+              */}
+              {badge && (
+                <span className="shrink-0 rounded-sm bg-muted px-1 text-[10px] leading-4 text-muted-foreground">
+                  {badge}
+                </span>
               )}
               <span className="min-w-0 flex-1 truncate text-left">{tab.title}</span>
               {closable && (
@@ -1107,7 +1168,7 @@ function ExplorerTabBar({
                   {strings.copyPath}
                   <ContextMenuShortcut>{strings.shortcutCopyPath}</ContextMenuShortcut>
                 </ContextMenuItem>
-                <ContextMenuItem disabled={!hasPath} onClick={() => onCopyRelativePath(tab)}>
+                <ContextMenuItem disabled={!inTask} onClick={() => onCopyRelativePath(tab)}>
                   <Copy />
                   {strings.copyRelativePath}
                 </ContextMenuItem>
@@ -1117,7 +1178,7 @@ function ExplorerTabBar({
                  * opening a file from a search hit or a diff: the tab tells them
                  * what is open, not where it is.
                  */}
-                <ContextMenuItem disabled={!hasPath} onClick={() => onRevealInFiles(tab)}>
+                <ContextMenuItem disabled={!inTask} onClick={() => onRevealInFiles(tab)}>
                   <LocateFixed />
                   {strings.revealInFiles}
                 </ContextMenuItem>
@@ -1125,7 +1186,7 @@ function ExplorerTabBar({
                   <GitBranch />
                   {strings.revealInSourceControl}
                 </ContextMenuItem>
-                <ContextMenuItem disabled={!hasPath} onClick={() => onShowInFolder(tab)}>
+                <ContextMenuItem disabled={!inTask} onClick={() => onShowInFolder(tab)}>
                   <ExternalLink />
                   {strings.showInFolder}
                   <ContextMenuShortcut>{strings.shortcutShowInFolder}</ContextMenuShortcut>

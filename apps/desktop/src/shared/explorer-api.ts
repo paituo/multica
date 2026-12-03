@@ -31,6 +31,18 @@ export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
  */
 export const EXPLORER_ABSOLUTE_PATH_CHANNEL = "explorer:absolute-path";
 export const EXPLORER_SHOW_IN_FOLDER_CHANNEL = "explorer:show-in-folder";
+/**
+ * The one channel that takes an absolute path, and the only one that can read
+ * outside the task directory.
+ *
+ * A symbol jump has to be able to land in the standard library or a module,
+ * which live at absolute paths gopls knows and the window does not. Rather than
+ * loosen `resolveInside` — whose whole value is that a relative path can never
+ * escape — the outside world gets its own door: three whitelisted roots
+ * (the checkout, `$GOROOT`, `$GOMODCACHE`), a source-extension allowlist, and a
+ * label on the tab saying where the file came from.
+ */
+export const EXPLORER_READ_EXTERNAL_CHANNEL = "explorer:read-external";
 
 /** Which root a request is addressed to. */
 export type ExplorerTarget = "worktree" | "project";
@@ -59,6 +71,13 @@ export type ExplorerFailureReason =
   | "too-large"
   /** `search` only: the request could not be turned into a matcher. */
   | "invalid-query"
+  /**
+   * `readExternal` only: the path is inside a whitelisted root but is not a
+   * kind the channel serves — an executable under `$GOROOT/bin`, a binary in
+   * the module cache. The roots are directories full of things a reader never
+   * means, so the extension allowlist is part of the guard, not a nicety.
+   */
+  | "denied"
   | "failed";
 
 export type ExplorerFailure = { ok: false; reason: ExplorerFailureReason; message?: string };
@@ -180,6 +199,20 @@ export type ExplorerApi = {
     path: string,
     options?: ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ content: ExplorerFileContent }>>;
+  /**
+   * Read one file by absolute path, from one of three whitelisted roots: the
+   * checkout this window was opened on, `$GOROOT` (standard library) or
+   * `$GOMODCACHE` (dependencies).
+   *
+   * Every other channel takes a path *relative* to the window's root. This one
+   * has to take an absolute path because its callers are symbol jumps: gopls
+   * answers with a location, and there is no relative form of
+   * `…/go/src/fmt/print.go` relative to a task directory. The main process
+   * therefore validates the opposite way — the path is accepted only when it
+   * resolves inside one of the three roots, checked lexically and again after
+   * `realpath`, with a source-extension allowlist on top.
+   */
+  readExternal: (path: string) => Promise<ExplorerResult<{ file: ExplorerExternalFile }>>;
   /**
    * Raw bytes of one file, for the media kinds. Separate from `readFile`
    * because the text path deliberately refuses binaries and anything over 2 MB,
@@ -351,4 +384,27 @@ export type ExplorerSearchResult = {
   limitHit: "files" | "matches" | "file-size" | null;
   /** True when the result was cut short at all (any of the three ceilings). */
   truncated: boolean;
+};
+
+/**
+ * Which whitelisted root an external file came from.
+ *
+ * `worktree` is the checkout or project directory the window was opened on —
+ * a definition can point anywhere inside it, including a repository the sidebar
+ * lists one level down. `stdlib` is `$GOROOT`, `module` is `$GOMODCACHE`.
+ */
+export type ExplorerExternalOrigin = "worktree" | "stdlib" | "module";
+
+/** One file read through the external channel, with its provenance. */
+export type ExplorerExternalFile = {
+  /** Absolute path, resolved on disk. Re-addressable: this channel takes it back. */
+  path: string;
+  /**
+   * Where the file came from. The tab annotates `stdlib` as `[标准库]` and
+   * `module` as `[依赖]` (the wording lives in the renderer's dictionary, not
+   * here), so a reader knows the file is not part of the task and cannot be
+   * diffed, revealed in the task's tree, or shown in the file manager.
+   */
+  origin: ExplorerExternalOrigin;
+  content: ExplorerFileContent;
 };

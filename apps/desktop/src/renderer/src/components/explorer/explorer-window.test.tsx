@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExplorerWindowContext } from "../../../../shared/explorer-window";
-import { useExplorerTabs } from "@/stores/explorer-tabs";
+import { useExplorerTabs, explorerTabId } from "@/stores/explorer-tabs";
 import { EXPLORER_STRINGS } from "./strings";
 
 // The three complaints this file exists for:
@@ -292,6 +292,84 @@ describe("ExplorerWindow tab menu", () => {
 
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("/worktree/MUL-1/a.ts"));
     expect(absolutePath).toHaveBeenCalledWith("worktree", "a.ts", { repoId: null });
+  });
+});
+
+describe("ExplorerWindow external tabs", () => {
+  const PRINT_GO = "/usr/local/go/src/fmt/print.go";
+
+  /** There is no UI to open one yet — a symbol jump does — so the store is driven. */
+  async function openExternalTab() {
+    await renderWindow();
+    act(() => {
+      useExplorerTabs.getState().open({
+        id: explorerTabId("external", PRINT_GO),
+        kind: "external",
+        title: "print.go",
+        path: PRINT_GO,
+        external: { origin: "stdlib" },
+      });
+    });
+    return screen.getByRole("tab", { name: new RegExp("print\\.go") });
+  }
+
+  it("labels a standard library file and gives the viewer its absolute path", async () => {
+    const tab = await openExternalTab();
+    expect(tab.textContent).toContain(EXPLORER_STRINGS.en.externalStdlib);
+    // The absolute path is the tab's identity and what the viewer reads.
+    expect(tab.getAttribute("title")).toBe(PRINT_GO);
+    expect(await screen.findByTestId(`viewer:${PRINT_GO}`)).toBeInTheDocument();
+  });
+
+  it("labels a module file with the dependency badge instead", async () => {
+    await renderWindow();
+    act(() => {
+      useExplorerTabs.getState().open({
+        id: explorerTabId("external", "/root/go/pkg/mod/example.com/dep@v1/x.go"),
+        kind: "external",
+        title: "x.go",
+        path: "/root/go/pkg/mod/example.com/dep@v1/x.go",
+        external: { origin: "module" },
+      });
+    });
+    const tab = screen.getByRole("tab", { name: /x\.go/ });
+    expect(tab.textContent).toContain(EXPLORER_STRINGS.en.externalModule);
+    expect(tab.textContent).not.toContain(EXPLORER_STRINGS.en.externalStdlib);
+  });
+
+  it("offers copy-path but not the commands that need a task-relative path", async () => {
+    const tab = await openExternalTab();
+    fireEvent.contextMenu(tab, { clientX: 120, clientY: 40, button: 2 });
+
+    const copy = await screen.findByText(EXPLORER_STRINGS.en.copyPath);
+    expect(copy.closest("[role='menuitem']")?.getAttribute("aria-disabled")).not.toBe("true");
+    // No row in the tree, no diff, and "show in file manager" would drop the
+    // reader in the Go installation rather than in their task.
+    for (const label of [
+      EXPLORER_STRINGS.en.copyRelativePath,
+      EXPLORER_STRINGS.en.revealInFiles,
+      EXPLORER_STRINGS.en.showInFolder,
+    ]) {
+      const item = screen.getByText(label).closest("[role='menuitem']");
+      expect(item?.getAttribute("aria-disabled") ?? "false", label).toBe("true");
+    }
+  });
+
+  it("copies the absolute path without asking the main process to resolve it", async () => {
+    const absolutePath = vi.fn();
+    vi.stubGlobal("desktopAPI", {
+      explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, fileHistory, filePair, absolutePath },
+      closeWindow: vi.fn(),
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+
+    const tab = await openExternalTab();
+    fireEvent.contextMenu(tab, { clientX: 120, clientY: 40, button: 2 });
+    fireEvent.click(await screen.findByText(EXPLORER_STRINGS.en.copyPath));
+
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(PRINT_GO));
+    expect(absolutePath).not.toHaveBeenCalled();
   });
 });
 
