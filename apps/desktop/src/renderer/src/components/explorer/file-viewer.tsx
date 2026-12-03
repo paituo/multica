@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Code, Copy, Eye } from "@multica/ui/icons";
+import { Code, Component, Copy, CornerDownRight, Eye, ExternalLink, Search, Type } from "@multica/ui/icons";
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
 import { Markdown } from "@multica/ui/markdown";
@@ -18,12 +19,13 @@ import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
 import { FileStage } from "./file-stage";
 import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
 import { type LspConnection, connectLanguageServer, releaseLanguageServer } from "./lsp-client";
-import { OutlinePanel } from "./outline-panel";
 import { outlineFromText } from "./outline-from-text";
-import { type OutlineState, useDocumentSymbols } from "./use-document-symbols";
+import { useDocumentSymbols } from "./use-document-symbols";
 import { PreviewFindBar } from "./preview-find-bar";
 import { useHighlightMatches, usePreviewMatches } from "./preview-find";
+import { ReferencesPicker, type ReferenceItem } from "./references-picker";
 import "./preview-find.css";
+import "./definition-link.css";
 import type { ExplorerStrings } from "./strings";
 import { useCtrlWheelZoom } from "./use-ctrl-wheel-zoom";
 import { useMonacoTheme } from "./use-monaco-theme";
@@ -121,6 +123,8 @@ export function FileViewer({
    * a ref would not re-render anything.
    */
   const [activeModel, setActiveModel] = useState<monaco.editor.ITextModel | null>(null);
+  /** Last position the pointer was over; see the hover effect below. */
+  const pointerRef = useRef<monaco.Position | null>(null);
   /** 0-based caret line: drives the breadcrumb chain and the outline highlight. */
   const [caretLine, setCaretLine] = useState<number | null>(null);
   /**
@@ -143,8 +147,13 @@ export function FileViewer({
   const zoomCode = useExplorerViewPrefs((pref) => pref.zoomCode);
   const previewPref = useExplorerViewPrefs((pref) => pref.markdownPreview);
   const setPreview = useExplorerViewPrefs((pref) => pref.setMarkdownPreview);
-  const outlineOpen = useExplorerViewPrefs((pref) => pref.outlineOpen);
-  const toggleOutline = useExplorerViewPrefs((pref) => pref.toggleOutline);
+  /**
+   * Bumped to open the breadcrumb symbol picker from outside the row: the
+   * toolbar's outline button and `Ctrl+Shift+O`. VS Code has no persistent
+   * outline rail — the outline *is* the breadcrumb dropdown there — so the old
+   * rail preference is gone and this is the only symbol surface.
+   */
+  const [symbolPickerSeq, setSymbolPickerSeq] = useState(0);
 
   const language = languageFor(path);
   const isMarkdown = language === "markdown";
@@ -442,12 +451,11 @@ export function FileViewer({
     [language, text],
   );
   const symbols = outline.state.symbols.length > 0 ? outline.state.symbols : scanned;
-  const outlineState: OutlineState =
-    outline.state.symbols.length > 0
-      ? outline.state
-      : symbols.length > 0
-        ? { status: "ready", symbols, message: strings.outlineHeuristic }
-        : outline.state;
+  /**
+   * Where the tree came from. A text scan is not a language server, and the row
+   * says so rather than letting the reader assume it is exact.
+   */
+  const scanHint = outline.state.symbols.length === 0 && symbols.length > 0 ? strings.outlineHeuristic : null;
   /**
    * Caret → enclosing symbols. Only the chain matters to the breadcrumbs; the
    * outline uses the same tree to highlight the row being read.
@@ -455,36 +463,71 @@ export function FileViewer({
   const chain = caretLine === null ? [] : symbolChainAt(symbols, caretLine);
 
   /**
-   * F12 / Ctrl-click on a symbol.
+   * Symbol navigation: one place that turns "the caret is here" into a request
+   * and an answer.
    *
-   * The request goes through the client rather than a Monaco provider: a
-   * provider would have to open the result itself, and opening a tab is the
-   * window's decision, not the editor's. Here the viewer only produces a
-   * location and hands it up.
+   * The requests go through the client rather than a Monaco provider: a provider
+   * would have to open the result itself, and opening a tab is the window's
+   * decision, not the editor's. Every method returns LSP `Location`s, which all
+   * three of VS Code's navigation commands share — only the method name differs
+   * (`definition`, `typeDefinition`, `implementation`, `references`).
    */
-  useEffect(() => {
-    const editor = editorRef.current;
-    if (!editor || !connection || !onOpenLocation) return;
-
-    const jump = async (position: monaco.Position): Promise<void> => {
-      const model = editor.getModel();
-      if (!model) return;
+  const locationsFor = useCallback(
+    async (
+      method: "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/implementation" | "textDocument/references",
+      position: monaco.Position,
+    ): Promise<ReferenceItem[]> => {
+      const editor = editorRef.current;
+      const model = editor?.getModel();
+      if (!editor || !model || !connection) return [];
+      const params: Record<string, unknown> = {
+        textDocument: { uri: model.uri.toString() },
+        position: { line: position.lineNumber - 1, character: position.column - 1 },
+      };
+      if (method === "textDocument/references") params.context = { includeDeclaration: true };
       try {
-        const answer = await connection.client.sendRequest<unknown>("textDocument/definition", {
-          textDocument: { uri: model.uri.toString() },
-          position: { line: position.lineNumber - 1, character: position.column - 1 },
-        });
-        const definition = firstDefinition(answer);
-        if (!definition) return;
-        onOpenLocation({
-          absolutePath: monaco.Uri.parse(definition.uri).fsPath,
-          line: definition.line + 1,
-          column: definition.character + 1,
-        });
+        const answer = await connection.client.sendRequest<unknown>(method, params);
+        return allLocations(answer);
       } catch {
         // Server gone or request cancelled: the document is still readable.
+        return [];
       }
-    };
+    },
+    [connection],
+  );
+
+  /** Menu commands: the pointer's token first, the caret as a fallback. */
+  const positionForMenu = useCallback(
+    () => pointerRef.current ?? editorRef.current?.getPosition() ?? null,
+    [],
+  );
+
+  const jumpTo = useCallback(
+    async (method: Parameters<typeof locationsFor>[0]) => {
+      const position = positionForMenu();
+      if (!position) return;
+      const [first] = await locationsFor(method, position);
+      if (first) onOpenLocation?.(first);
+    },
+    [locationsFor, onOpenLocation, positionForMenu],
+  );
+
+  const [references, setReferences] = useState<{
+    status: "idle" | "loading" | "ready";
+    items: ReferenceItem[];
+  }>({ status: "idle", items: [] });
+
+  const findReferences = useCallback(async () => {
+    const position = positionForMenu();
+    if (!position) return;
+    setReferences({ status: "loading", items: [] });
+    const items = await locationsFor("textDocument/references", position);
+    setReferences({ status: "ready", items });
+  }, [locationsFor, positionForMenu]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !connection) return;
 
     const action = editor.addAction({
       id: "explorer.goToDefinition",
@@ -496,7 +539,9 @@ export function FileViewer({
       contextMenuOrder: 1.5,
       run: (instance) => {
         const position = instance.getPosition();
-        if (position) void jump(position);
+        if (position) void locationsFor("textDocument/definition", position).then(([first]) => {
+          if (first) onOpenLocation?.(first);
+        });
       },
     });
     const click = editor.onMouseDown((event) => {
@@ -505,13 +550,126 @@ export function FileViewer({
       const position = event.target.position;
       if (!position) return;
       event.event.preventDefault();
-      void jump(position);
+      void locationsFor("textDocument/definition", position).then(([first]) => {
+        if (first) onOpenLocation?.(first);
+      });
     });
     return () => {
       action.dispose();
       click.dispose();
     };
-  }, [connection, onOpenLocation, strings.goToDefinition]);
+  }, [connection, onOpenLocation, locationsFor, strings.goToDefinition]);
+
+  /**
+   * Ctrl/Cmd + hover: underline the symbol and switch to a pointer.
+   *
+   * VS Code only underlines something that is actually navigable, so the hover
+   * asks the server for a definition before decorating — debounced, and cached
+   * per word, because `mousemove` fires many times a second over one token.
+   */
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !connection) return;
+
+    const decorations = editor.createDecorationsCollection([]);
+    const cache = new Map<string, boolean>();
+    let ctrlHeld = false;
+    let hovered: { position: monaco.Position; word: monaco.editor.IWordAtPosition } | null = null;
+    let timer: number | null = null;
+
+    const clear = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      decorations.clear();
+    };
+
+    const decorate = async () => {
+      if (!ctrlHeld || !hovered) return;
+      const { position, word } = hovered;
+      const model = editor.getModel();
+      if (!model) return;
+      const key = `${model.uri.toString()}:${word.word}`;
+      let navigable = cache.get(key);
+      if (navigable === undefined) {
+        const found = await locationsFor("textDocument/definition", position);
+        navigable = found.length > 0;
+        cache.set(key, navigable);
+      }
+      if (!navigable || !ctrlHeld) return;
+      // Re-read the word: the pointer may have moved to another token while the
+      // request was in flight.
+      const still = hovered;
+      if (!still || still.word.word !== word.word) return;
+      decorations.set([
+        {
+          range: new monaco.Range(
+            still.position.lineNumber,
+            still.word.startColumn,
+            still.position.lineNumber,
+            still.word.endColumn,
+          ),
+          options: { inlineClassName: "explorer-definition-link" },
+        },
+      ]);
+    };
+
+    const move = editor.onMouseMove((event) => {
+      const position = event.target.position;
+      // Remembered for the context menu: a right-click does not move Monaco's
+      // caret when its own menu is off, so "go to definition" from the menu has
+      // to use the token under the pointer, exactly like the F12 key uses the
+      // caret.
+      pointerRef.current = position ?? null;
+      if (!ctrlHeld) return;
+      if (!position) {
+        clear();
+        hovered = null;
+        return;
+      }
+      const word = editor.getModel()?.getWordAtPosition(position) ?? null;
+      if (!word) {
+        clear();
+        hovered = null;
+        return;
+      }
+      hovered = { position, word };
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => void decorate(), 120);
+    });
+
+    const leave = editor.onMouseLeave(() => {
+      hovered = null;
+      clear();
+    });
+
+    // `mousemove` carries the modifier state, so the editor only learns about a
+    // change of modifier on the next movement — these listeners make the
+    // underline appear and disappear under a stationary pointer too.
+    const onKey = (event: KeyboardEvent) => {
+      const held = event.ctrlKey || event.metaKey;
+      if (held === ctrlHeld) return;
+      ctrlHeld = held;
+      if (!held) {
+        hovered = null;
+        clear();
+      }
+    };
+
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKey);
+    window.addEventListener("blur", onKey as unknown as EventListener);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKey);
+      window.removeEventListener("blur", onKey as unknown as EventListener);
+      clear();
+      move.dispose();
+      leave.dispose();
+      decorations.clear();
+    };
+  }, [connection, locationsFor]);
 
   // Options are pushed, never re-created: `updateOptions` keeps the scroll
   // position and the find widget alive. This also covers the case where the
@@ -535,25 +693,25 @@ export function FileViewer({
     if (visible) editorRef.current?.layout();
   }, [visible]);
 
-  // The outline rail takes width away from the editor, which Monaco only learns
-  // about through an explicit layout — it sizes itself from its container once.
+  // The outline used to take width away from the editor; the picker does not,
+  // so the only re-layout triggers left are the preview and tab visibility.
   useEffect(() => {
     if (visible && !previewing) editorRef.current?.layout();
-  }, [visible, previewing, outlineOpen, servicesGo]);
+  }, [visible, previewing]);
 
-  // VS Code's `Ctrl+Shift+O` ("Go to symbol in editor"): here it toggles the
-  // outline rail, which is the same list without a second focus trap.
+  // VS Code's `Ctrl+Shift+O` ("Go to symbol in editor"): the same dropdown the
+  // breadcrumb row opens.
   useEffect(() => {
     if (!hasText || previewing) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
       if (event.key.toLowerCase() !== "o") return;
       event.preventDefault();
-      toggleOutline();
+      setSymbolPickerSeq((value) => value + 1);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasText, previewing, toggleOutline]);
+  }, [hasText, previewing]);
 
   // VS Code's "open preview to the side"; here it flips the same pane.
   useEffect(() => {
@@ -591,9 +749,36 @@ export function FileViewer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [previewing, findOpen]);
 
-  const copyPath = useCallback(() => {
-    void navigator.clipboard.writeText(path);
-  }, [path]);
+  /** Absolute on disk: an external tab already holds it, an in-tree one asks. */
+  const copyAbsolutePath = useCallback(async () => {
+    if (external) {
+      await writeClipboard(path);
+      return;
+    }
+    const result = await window.desktopAPI.explorer.absolutePath(target, path, { repoId });
+    if (result.ok) await writeClipboard(result.absolutePath);
+  }, [external, path, target, repoId]);
+
+  const copyRelativePath = useCallback(async () => {
+    if (external) return;
+    await writeClipboard(path);
+  }, [external, path]);
+
+  const showInFolder = useCallback(async () => {
+    if (external) return;
+    await window.desktopAPI.explorer.showInFolder(target, path, { repoId });
+  }, [external, path, target, repoId]);
+
+  /** Monaco's own clipboard commands, for the menu entries VS Code has. */
+  const runEditorAction = useCallback((id: string) => {
+    void editorRef.current?.getAction(id)?.run();
+  }, []);
+
+  /** The rendered pane has no editor behind it; its selection is the DOM's. */
+  const copyPreviewSelection = useCallback(async () => {
+    const selected = window.getSelection()?.toString() ?? "";
+    if (selected) await writeClipboard(selected);
+  }, []);
 
   /** Move the caret to a symbol's declaration, in this file. */
   const revealAt = useCallback((line: number, column: number) => {
@@ -624,7 +809,8 @@ export function FileViewer({
           : strings.symbolServiceFailed
       : null;
 
-  const outlineVisible = outlineOpen && hasText && !previewing;
+  /** LSP unavailability first, then "this is only a text scan". */
+  const breadcrumbHint = lspHint ?? scanHint;
 
   // Images, PDFs and media own their whole tab: no source to show, and Monaco's
   // toolbar (font size, wrap) means nothing to them.
@@ -644,21 +830,24 @@ export function FileViewer({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="relative flex h-full min-h-0 flex-col">
       <CodeToolbar
         strings={strings}
         previewToggle={previewToggle}
         outlineToggle={
-          hasText && !previewing ? { open: outlineOpen, onToggle: toggleOutline } : undefined
+          hasText && !previewing ? { onOpen: () => setSymbolPickerSeq((value) => value + 1) } : undefined
         }
       />
       {!previewing && (
         <Breadcrumbs
           path={path}
           chain={chain}
+          activeLine={caretLine}
+          symbols={symbols}
           onReveal={revealAt}
           strings={strings}
-          hint={lspHint}
+          hint={breadcrumbHint}
+          openSignal={symbolPickerSeq}
         />
       )}
       <div className="flex min-h-0 flex-1">
@@ -755,6 +944,34 @@ export function FileViewer({
         </ContextMenuTrigger>
 
         <ContextMenuContent>
+          {connection && (
+            <>
+              {/* VS Code's navigation group. "Peek" has no surface here yet, so
+                  it is left out rather than shown as a dead row. */}
+              <ContextMenuItem onClick={() => void jumpTo("textDocument/definition")}>
+                <CornerDownRight />
+                {strings.goToDefinition}
+                <ContextMenuShortcut>F12</ContextMenuShortcut>
+              </ContextMenuItem>
+              <ContextMenuItem onClick={() => void jumpTo("textDocument/typeDefinition")}>
+                <Type />
+                {strings.goToTypeDefinition}
+              </ContextMenuItem>
+              <ContextMenuItem onClick={() => void jumpTo("textDocument/implementation")}>
+                <Component />
+                {strings.goToImplementation}
+                {/* eslint-disable-next-line no-restricted-syntax -- keyboard shortcut, not prose */}
+                <ContextMenuShortcut>Ctrl+F12</ContextMenuShortcut>
+              </ContextMenuItem>
+              <ContextMenuItem onClick={() => void findReferences()}>
+                <Search />
+                {strings.goToReferences}
+                {/* eslint-disable-next-line no-restricted-syntax -- keyboard shortcut, not prose */}
+                <ContextMenuShortcut>Shift+F12</ContextMenuShortcut>
+              </ContextMenuItem>
+              <ContextMenuSeparator />
+            </>
+          )}
           {richAvailable && (
             <>
               <ContextMenuItem onClick={() => setRich(!richWanted)}>
@@ -764,25 +981,62 @@ export function FileViewer({
               <ContextMenuSeparator />
             </>
           )}
-          <ContextMenuItem onClick={copyPath}>
+          {/* Monaco's own menu is switched off (`contextmenu: false`) so the
+              window can draw this one; clipboard has to come back by hand. */}
+          <ContextMenuItem
+            onClick={() => (previewing ? void copyPreviewSelection() : runEditorAction("editor.action.clipboardCopyAction"))}
+          >
+            <Copy />
+            {strings.copySelection}
+            {/* eslint-disable-next-line no-restricted-syntax -- keyboard shortcut, not prose */}
+            <ContextMenuShortcut>Ctrl+C</ContextMenuShortcut>
+          </ContextMenuItem>
+          <ContextMenuItem disabled={previewing} onClick={() => runEditorAction("editor.action.selectAll")}>
+            {strings.selectAll}
+            {/* eslint-disable-next-line no-restricted-syntax -- keyboard shortcut, not prose */}
+            <ContextMenuShortcut>Ctrl+A</ContextMenuShortcut>
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onClick={() => void copyAbsolutePath()}>
             <Copy />
             {strings.copyPath}
+          </ContextMenuItem>
+          <ContextMenuItem disabled={Boolean(external)} onClick={() => void copyRelativePath()}>
+            <Copy />
+            {strings.copyRelativePath}
+          </ContextMenuItem>
+          <ContextMenuItem disabled={Boolean(external)} onClick={() => void showInFolder()}>
+            <ExternalLink />
+            {strings.showInFolder}
           </ContextMenuItem>
         </ContextMenuContent>
           </ContextMenu>
         </div>
-        {outlineVisible && (
-          <OutlinePanel
-            state={outlineState}
-            activeLine={caretLine}
-            onReveal={revealAt}
-            onClose={toggleOutline}
-            strings={strings}
-          />
-        )}
       </div>
+
+      {references.status !== "idle" && (
+        <ReferencesPicker
+          items={references.items}
+          loading={references.status === "loading"}
+          onPick={(item) => {
+            setReferences({ status: "idle", items: [] });
+            onOpenLocation?.(item);
+          }}
+          onClose={() => setReferences({ status: "idle", items: [] })}
+          strings={strings}
+        />
+      )}
     </div>
   );
+}
+
+/** Clipboard writes fail silently when the window lost focus mid-click. */
+async function writeClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Nothing to do: the command is a convenience, not a state change.
+  }
 }
 
 function baseName(path: string): string {
@@ -791,17 +1045,17 @@ function baseName(path: string): string {
 }
 
 /**
- * First usable entry of a `textDocument/definition` answer.
+ * Every usable entry of a location-shaped LSP answer.
  *
  * LSP allows three shapes and servers pick freely: a single `Location`, an array
  * of them, or `LocationLink`s that carry `targetUri` / `targetSelectionRange`.
- * Go to definition on a method usually answers with one of each in a
- * sub-selection, so taking the first is the behaviour every editor has.
+ * Go to definition on a method usually answers with one; references answer with
+ * many; both are flattened here so the caller never has to know which it got.
+ * Entries without a URI or a line are dropped rather than opened at line 1.
  */
-function firstDefinition(
-  answer: unknown,
-): { uri: string; line: number; character: number } | null {
+function allLocations(answer: unknown): ReferenceItem[] {
   const entries = Array.isArray(answer) ? answer : answer ? [answer] : [];
+  const locations: ReferenceItem[] = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as Record<string, unknown>;
@@ -813,7 +1067,11 @@ function firstDefinition(
     const line = range?.start?.line;
     if (typeof line !== "number") continue;
     const character = range?.start?.character;
-    return { uri, line, character: typeof character === "number" ? character : 0 };
+    locations.push({
+      absolutePath: monaco.Uri.parse(uri).fsPath,
+      line: line + 1,
+      column: (typeof character === "number" ? character : 0) + 1,
+    });
   }
-  return null;
+  return locations;
 }

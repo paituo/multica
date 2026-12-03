@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -58,6 +59,7 @@ import { FileViewer } from "./file-viewer";
 import { SearchPanel } from "./search-panel";
 import { SidebarResizer } from "./sidebar-resizer";
 import { useExplorerStrings, type ExplorerStrings } from "./strings";
+import { computeTabLabels } from "./tab-labels";
 import { FileTimeline } from "./timeline";
 import { IssueWindow } from "../issue-window";
 import { TRAFFIC_LIGHT_CLEARANCE } from "../window-toolbar";
@@ -310,13 +312,16 @@ function ExplorerBody({
 
   useEffect(() => {
     let cancelled = false;
-    setReposPending(true);
+    // Silent refresh: `reposPending` is only ever true for the first read.
+    // Flipping it back on a focus regain unmounted the whole tree (the panel
+    // shows "loading" while pending), which is what made an alt-tab feel like a
+    // full reload and lose every expanded folder.
     void window.desktopAPI.explorer.repos(target).then((result) => {
       if (cancelled) return;
       setReposPending(false);
       if (!result.ok) {
-        setRepos([]);
-        setReposError(result.reason === "no-git" ? strings.noGit : strings.loadFailed);
+        setRepos((previous) => previous ?? []);
+        setReposError((previous) => (previous ? previous : result.reason === "no-git" ? strings.noGit : strings.loadFailed));
         return;
       }
       setReposError(null);
@@ -435,6 +440,12 @@ function ExplorerBody({
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0];
   const activeIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTab?.id));
 
+  /** Stable across renders unless the repository list itself changes. */
+  const repoLabelFor = useCallback(
+    (repoId: string | null) => repos?.find((repo) => repo.id === repoId)?.label ?? null,
+    [repos],
+  );
+
   /**
    * The change-list row that the visible tab belongs to.
    *
@@ -495,6 +506,34 @@ function ExplorerBody({
     }
   }, []);
 
+  /**
+   * The same three commands for a tree row, which knows its path but not a tab.
+   * Kept separate from the tab versions because a row has its repository handed
+   * in by the section that rendered it.
+   */
+  const copyPathFor = useCallback(
+    async (repoId: string, path: string) => {
+      const result = await window.desktopAPI.explorer.absolutePath(target, path, { repoId });
+      if (result.ok) await writeClipboard(result.absolutePath);
+    },
+    [target],
+  );
+
+  const copyRelativePathFor = useCallback(async (path: string) => {
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch {
+      // Nothing to do: the command is a convenience, not a state change.
+    }
+  }, []);
+
+  const showInFolderFor = useCallback(
+    async (repoId: string, path: string) => {
+      await window.desktopAPI.explorer.showInFolder(target, path, { repoId });
+    },
+    [target],
+  );
+
   const showTabInFolder = useCallback(
     async (tab: ExplorerTab) => {
       const path = tabRelativePath(tab);
@@ -533,6 +572,27 @@ function ExplorerBody({
   );
 
   /**
+   * VS Code's `explorer.autoReveal` (default on): activating an editor tab makes
+   * the explorer select and scroll to its file, expanding the folders on the
+   * way. It never steals focus and never clears the filter — those are the
+   * differences between this and the explicit "reveal in Files view" command.
+   */
+  const autoRevealedId = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeFileTab) return;
+    if (autoRevealedId.current === activeFileTab.id) return;
+    autoRevealedId.current = activeFileTab.id;
+    const path = tabRelativePath(activeFileTab);
+    if (!path) return;
+    setFileReveal((previous) => ({
+      repoId: activeFileTab.repoId ?? null,
+      path,
+      seq: (previous?.seq ?? 0) + 1,
+      auto: true,
+    }));
+  }, [activeFileTab]);
+
+  /**
    * `Shift+Alt+C` / `Shift+Alt+R`, VS Code's copy-path and show-in-OS
    * shortcuts. Chords (`Ctrl+K Ctrl+Shift+C`) are not bound: this window binds
    * single strokes only, and a half-entered chord would swallow the next key.
@@ -556,6 +616,7 @@ function ExplorerBody({
       <ExplorerTabBar
         tabs={tabs}
         activeId={activeTab?.id ?? TASK_TAB_ID}
+        repoLabel={repoLabelFor}
         onActivate={activate}
         onClose={closeTab}
         onCloseOthers={closeOtherTabs}
@@ -618,6 +679,11 @@ function ExplorerBody({
                               : null
                           }
                           reveal={fileReveal}
+                          actions={{
+                            onCopyPath: (repoId, path) => void copyPathFor(repoId, path),
+                            onCopyRelativePath: (path) => void copyRelativePathFor(path),
+                            onShowInFolder: (repoId, path) => void showInFolderFor(repoId, path),
+                          }}
                           onOpen={openFile}
                           strings={strings}
                         />
@@ -1009,6 +1075,7 @@ async function writeClipboard(text: string): Promise<void> {
 function ExplorerTabBar({
   tabs,
   activeId,
+  repoLabel,
   onActivate,
   onClose,
   onCloseOthers,
@@ -1024,6 +1091,8 @@ function ExplorerTabBar({
 }: {
   tabs: ExplorerTab[];
   activeId: string;
+  /** Repository name, used to separate identical paths in two checkouts. */
+  repoLabel: (repoId: string | null) => string | null;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
   onCloseOthers: (id: string) => void;
@@ -1038,6 +1107,12 @@ function ExplorerTabBar({
   strings: ExplorerStrings;
 }) {
   const stripRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * Recomputed for the whole strip whenever the tab list changes — a name that
+   * was unique stops being unique the moment another file of the same name
+   * opens, and the earlier tab has to grow a description too.
+   */
+  const labels = useMemo(() => computeTabLabels(tabs, repoLabel), [tabs, repoLabel]);
 
   /**
    * Roving tabindex across the strip, as the tab pattern expects: only the
@@ -1099,6 +1174,7 @@ function ExplorerTabBar({
           // that needs a path — copying, revealing, showing on disk — applies.
           const hasPath = Boolean(tab.path);
           const badge = externalBadge(tab, strings);
+          const label = labels.get(tab.id) ?? { name: tab.title, description: null };
           /**
            * Whether the path means something *inside* the task. An external tab
            * carries an absolute path to the Go installation, which the file
@@ -1171,7 +1247,17 @@ function ExplorerTabBar({
                   {badge}
                 </span>
               )}
-              <span className="min-w-0 flex-1 truncate text-left">{tab.title}</span>
+              <span className="min-w-0 flex-1 truncate text-left">{label.name}</span>
+              {label.description && (
+                // VS Code's "distinguishing part": only present for a duplicate
+                // name, and deliberately quieter than the name itself.
+                <span
+                  className="max-w-[96px] min-w-0 shrink-0 truncate text-[10px] text-muted-foreground/70"
+                  aria-hidden="true"
+                >
+                  {label.description}
+                </span>
+              )}
               {closable && (
                 <button
                   type="button"

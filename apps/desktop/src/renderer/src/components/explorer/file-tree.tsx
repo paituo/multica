@@ -6,13 +6,28 @@ import {
   useRef,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { ChevronDown, ChevronRight, FileText, FolderOpen } from "@multica/ui/icons";
+import { ChevronDown, ChevronRight, Copy, ExternalLink, FileText, FolderOpen } from "@multica/ui/icons";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@multica/ui/components/ui/context-menu";
 import { statusColorClass, statusLetter, type FileStatusDecoration } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
 
 type TreeNode = { name: string; path: string; dir: boolean; children: TreeNode[] };
 
 const INDENT_PX = 12;
+
+/** Commands the tree's row menu needs; all path-relative, like every other view. */
+export type FileTreeActions = {
+  onOpen: (path: string) => void;
+  onCopyPath: (path: string) => void;
+  onCopyRelativePath: (path: string) => void;
+  onShowInFolder: (path: string) => void;
+};
 
 /**
  * Build a nested tree from the flat path list `git ls-files` returns. Paths use
@@ -65,6 +80,7 @@ export function FileTree({
   reveal = null,
   onToggle,
   decorations,
+  actions,
   onOpen,
   strings,
 }: {
@@ -82,10 +98,12 @@ export function FileTree({
    * Scroll this file into view once per `seq`. The caller has already opened
    * its ancestors and cleared its filter; this only has to find the row.
    */
-  reveal?: { path: string; seq: number } | null;
+  reveal?: { path: string; seq: number; auto?: boolean } | null;
   onToggle: (path: string) => void;
   /** Git status per path; changed files get a coloured letter, as in VS Code. */
   decorations?: ReadonlyMap<string, FileStatusDecoration>;
+  /** Row context menu; omitted in tests and the visual harness. */
+  actions?: FileTreeActions;
   onOpen: (path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -120,7 +138,9 @@ export function FileTree({
     // Optional call: jsdom has no `scrollIntoView`, and a missing scroll is not
     // worth an exception in a component test.
     row.scrollIntoView?.({ block: "center" });
-    row.focus?.({ preventScroll: true });
+    // Auto-reveal (the editor switched tabs) only scrolls and selects — focus
+    // stays in the editor, exactly as VS Code's `explorer.autoReveal` does.
+    if (!reveal.auto) row.focus?.({ preventScroll: true });
   }, [reveal, expanded, tree]);
 
   /**
@@ -236,6 +256,8 @@ export function FileTree({
         changedDirs={changedDirs}
         onToggle={onToggle}
         onOpen={onOpen}
+        actions={actions}
+        strings={strings}
       />
     </div>
   );
@@ -295,6 +317,8 @@ function TreeRows({
   changedDirs,
   onToggle,
   onOpen,
+  actions,
+  strings,
 }: {
   nodes: TreeNode[];
   depth: number;
@@ -306,6 +330,8 @@ function TreeRows({
   changedDirs: ReadonlySet<string>;
   onToggle: (path: string) => void;
   onOpen: (path: string) => void;
+  actions?: FileTreeActions;
+  strings: ExplorerStrings;
 }) {
   return (
     <>
@@ -314,8 +340,7 @@ function TreeRows({
         const isSelected = selectedPath === node.path;
         const decoration = node.dir ? undefined : decorations?.get(node.path);
         const letter = decoration ? statusLetter(decoration.status, decoration.untracked) : null;
-        return (
-          <Fragment key={node.path}>
+        const row = (
             <button
               type="button"
               onClick={() => (node.dir ? onToggle(node.path) : onOpen(node.path))}
@@ -324,20 +349,31 @@ function TreeRows({
               // focusable — `tabIndex={-1}` only removes it from tab order.
               tabIndex={-1}
               aria-expanded={node.dir ? isOpen : undefined}
+              aria-selected={!node.dir ? isSelected : undefined}
               data-tree-row="true"
               data-path={node.path}
               data-depth={depth}
               data-dir={node.dir ? "1" : "0"}
               data-open={node.dir ? (isOpen ? "1" : "0") : undefined}
               className={[
-                "flex w-full items-center gap-1 rounded-sm py-[3px] pr-2 text-left text-[12px] leading-5 outline-none",
+                "relative flex w-full items-center gap-1 rounded-sm py-[3px] pr-2 text-left text-[12px] leading-5 outline-none",
+                // VS Code's list selection is a filled, high-contrast band, not
+                // the barely-tinted hover colour: with 5 000 rows on screen the
+                // active file has to be findable at a glance. The inset ring
+                // keeps the band visible on both themes.
                 isSelected
-                  ? "bg-accent text-accent-foreground"
+                  ? "bg-primary/15 font-medium text-foreground ring-1 ring-inset ring-primary/40"
                   : "text-foreground/90 hover:bg-accent/60 focus-visible:bg-accent/60",
               ].join(" ")}
               style={{ paddingLeft: depth * INDENT_PX + 6 }}
               title={node.path}
             >
+              {isSelected && (
+                <span
+                  className="pointer-events-none absolute inset-y-0 left-0 w-[2px] rounded-full bg-primary"
+                  aria-hidden="true"
+                />
+              )}
               {node.dir ? (
                 isOpen ? (
                   <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -381,6 +417,38 @@ function TreeRows({
                 </span>
               )}
             </button>
+        );
+        return (
+          <Fragment key={node.path}>
+            {node.dir || !actions ? (
+              row
+            ) : (
+              // VS Code's explorer row menu: open, copy path (absolute and
+              // workspace-relative), reveal in the OS file manager.
+              <ContextMenu>
+                <ContextMenuTrigger render={row} />
+                <ContextMenuContent>
+                  <ContextMenuItem onClick={() => actions.onOpen(node.path)}>
+                    <FileText />
+                    {strings.openFile}
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem onClick={() => actions.onCopyPath(node.path)}>
+                    <Copy />
+                    {strings.copyPath}
+                  </ContextMenuItem>
+                  <ContextMenuItem onClick={() => actions.onCopyRelativePath(node.path)}>
+                    <Copy />
+                    {strings.copyRelativePath}
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem onClick={() => actions.onShowInFolder(node.path)}>
+                    <ExternalLink />
+                    {strings.showInFolder}
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
+            )}
             {node.dir && isOpen && node.children.length > 0 && (
               <TreeRows
                 nodes={node.children}
@@ -392,6 +460,8 @@ function TreeRows({
                 changedDirs={changedDirs}
                 onToggle={onToggle}
                 onOpen={onOpen}
+                actions={actions}
+                strings={strings}
               />
             )}
           </Fragment>

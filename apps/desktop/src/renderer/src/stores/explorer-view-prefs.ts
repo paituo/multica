@@ -75,12 +75,6 @@ type Stored = {
   showUntracked: boolean;
   /** Width of the file/changes sidebar, in CSS pixels. */
   sidebarWidth: number;
-  /**
-   * Show the outline rail beside the code. On by default: the rail is the point
-   * of the window for a long file, and an empty rail is its own explanation
-   * ("no symbols") rather than a mystery.
-   */
-  outlineOpen: boolean;
 };
 
 const STORAGE_KEY = "multica_explorer_view_prefs";
@@ -95,7 +89,6 @@ const DEFAULTS: Stored = {
   markdownPreview: false,
   showUntracked: true,
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
-  outlineOpen: true,
 };
 
 export function clampFontSize(value: number): number {
@@ -130,7 +123,6 @@ export function readViewPrefs(): Stored {
       sidebarWidth: clampSidebarWidth(
         typeof parsed.sidebarWidth === "number" ? parsed.sidebarWidth : DEFAULTS.sidebarWidth,
       ),
-      outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULTS.outlineOpen,
     };
   } catch {
     return { ...DEFAULTS };
@@ -165,8 +157,6 @@ type ExplorerViewPrefsState = Stored & {
   toggleShowUntracked: () => void;
   setSidebarWidth: (width: number) => void;
   resetSidebarWidth: () => void;
-  setOutlineOpen: (open: boolean) => void;
-  toggleOutline: () => void;
 };
 
 const initial = readViewPrefs();
@@ -229,12 +219,6 @@ export const useExplorerViewPrefs = create<ExplorerViewPrefsState>((set, get) =>
     writeViewPrefs({ ...get(), sidebarWidth });
   },
   resetSidebarWidth: () => get().setSidebarWidth(DEFAULT_SIDEBAR_WIDTH),
-  setOutlineOpen: (outlineOpen) => {
-    if (outlineOpen === get().outlineOpen) return;
-    set({ outlineOpen });
-    writeViewPrefs({ ...get(), outlineOpen });
-  },
-  toggleOutline: () => get().setOutlineOpen(!get().outlineOpen),
 }));
 
 /** Percentage shown in the toolbar; 12 px is the reference size. */

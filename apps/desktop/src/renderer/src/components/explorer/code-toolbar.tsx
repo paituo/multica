@@ -29,8 +29,8 @@ export function CodeToolbar({
    * the editor title bar for exactly those.
    */
   previewToggle?: { previewing: boolean; onChange: (previewing: boolean) => void };
-  /** Renders the outline switch. File view only, and only when a symbol source exists. */
-  outlineToggle?: { open: boolean; onToggle: () => void };
+  /** Renders the symbol-picker button. File view only, and only when a symbol source exists. */
+  outlineToggle?: { onOpen: () => void };
 }) {
   const fontSize = useExplorerViewPrefs((state) => state.codeFontSize);
   const zoomCode = useExplorerViewPrefs((state) => state.zoomCode);
@@ -89,8 +89,7 @@ export function CodeToolbar({
           <ToolbarButton
             label={strings.outlineToggle}
             title={strings.outlineToggle}
-            onClick={outlineToggle.onToggle}
-            pressed={outlineToggle.open}
+            onClick={outlineToggle.onOpen}
           >
             <ListTree className="size-3" aria-hidden="true" />
           </ToolbarButton>

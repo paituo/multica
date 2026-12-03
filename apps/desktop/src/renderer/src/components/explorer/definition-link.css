@@ -1,0 +1,13 @@
+/*
+ * The Ctrl/Cmd + hover affordance on a navigable symbol.
+ *
+ * VS Code marks the token itself — an underline on the text, plus a pointer
+ * cursor — rather than highlighting the line. Monaco's decoration
+ * `inlineClassName` is the equivalent hook: it lands on the spans that wrap the
+ * word, so both properties apply exactly to the identifier.
+ */
+.explorer-definition-link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}

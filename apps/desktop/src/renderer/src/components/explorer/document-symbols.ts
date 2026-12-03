@@ -190,3 +190,20 @@ export function flattenSymbols(nodes: OutlineNode[]): OutlineNode[] {
   }
   return all;
 }
+
+/** One row of the symbol picker: the node plus how deep it sits. */
+export type FlatSymbol = { node: OutlineNode; depth: number };
+
+/**
+ * Pre-order flattening with depth, which is what a picker needs: VS Code's
+ * "Go to Symbol in Editor" shows a flat, indented list of the whole outline in
+ * document order, so a nested method stays visually under its type.
+ */
+export function flattenSymbolsWithDepth(nodes: OutlineNode[], depth = 0): FlatSymbol[] {
+  const rows: FlatSymbol[] = [];
+  for (const node of nodes) {
+    rows.push({ node, depth });
+    rows.push(...flattenSymbolsWithDepth(node.children, depth + 1));
+  }
+  return rows;
+}

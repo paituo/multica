@@ -10,7 +10,7 @@ import type {
   ExplorerRepoEntry,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
-import { FileTree, parentDirectories } from "./file-tree";
+import { FileTree, parentDirectories, type FileTreeActions } from "./file-tree";
 import { FilterInput } from "./filter-input";
 import type { FileStatusDecoration } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
@@ -37,8 +37,12 @@ type TreeCommand = { seq: number; mode: "expand" | "collapse" };
  *
  * `seq` increments per request so the same file can be revealed twice — the
  * second click has to re-expand what the reader collapsed in between.
+ *
+ * `auto` marks VS Code's `explorer.autoReveal`: the request came from switching
+ * editor tabs, so it may select and scroll but must not clear the reader's
+ * filter or steal focus from the editor.
  */
-export type FileReveal = { repoId: string | null; path: string; seq: number };
+export type FileReveal = { repoId: string | null; path: string; seq: number; auto?: boolean };
 
 /**
  * Whether a request targets this section.
@@ -51,6 +55,21 @@ function revealTargets(revealId: string | null, repoId: string): boolean {
   return revealId === repoId || (revealId === null && repoId === "root");
 }
 
+/**
+ * Expansion memory for one session, keyed by target + repository.
+ *
+ * VS Code keeps each tree view's expansion in its view state for the lifetime
+ * of the window; the tree here lives inside a section component that is
+ * unmounted when the repository list is re-read or the target switches. Keeping
+ * the set at module scope is the smallest thing that survives those remounts —
+ * it is not persisted, because a new window should start collapsed.
+ */
+const expansionMemory = new Map<string, Set<string>>();
+
+function expansionKey(target: ExplorerTarget, repoId: string): string {
+  return `${target}:${repoId}`;
+}
+
 export function FilePanel({
   target,
   repos,
@@ -59,6 +78,7 @@ export function FilePanel({
   refreshToken,
   selected,
   reveal,
+  actions,
   onOpen,
   strings,
 }: {
@@ -77,6 +97,12 @@ export function FilePanel({
   selected: { repoId: string | null; path: string } | null;
   /** One-shot reveal request from the tab menu; see `FileReveal`. */
   reveal?: FileReveal | null;
+  /** Row context menu commands; resolved against the row's own repository. */
+  actions?: {
+    onCopyPath: (repoId: string, path: string) => void;
+    onCopyRelativePath: (path: string) => void;
+    onShowInFolder: (repoId: string, path: string) => void;
+  };
   onOpen: (repoId: string, path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -98,11 +124,15 @@ export function FilePanel({
    * A reveal has to clear the two things that would hide its row: a filter the
    * file does not match, and a collapsed section. Both are panel-level state, so
    * this is the only place that can do it.
+   *
+   * An automatic reveal (the editor switched tabs) deliberately leaves the
+   * filter alone: VS Code does not silently discard what the user typed into the
+   * explorer's search box just because another file was opened.
    */
   useEffect(() => {
     if (!reveal) return;
     const repoId = reveal.repoId;
-    setFilter("");
+    if (!reveal.auto) setFilter("");
     setCollapsed((previous) => {
       if (repoId === null || !previous.has(repoId)) return previous;
       const next = new Set(previous);
@@ -189,8 +219,18 @@ export function FilePanel({
                   filter={filter}
                   command={command}
                   refreshToken={refreshToken}
-                  selectedPath={selected && selected.repoId === repo.id ? selected.path : null}
+                  selectedPath={
+                    selected && revealTargets(selected.repoId, repo.id) ? selected.path : null
+                  }
                   reveal={repoReveal}
+                  actions={
+                    actions && {
+                      onOpen: (path) => onOpen(repo.id, path),
+                      onCopyPath: (path) => actions.onCopyPath(repo.id, path),
+                      onCopyRelativePath: actions.onCopyRelativePath,
+                      onShowInFolder: (path) => actions.onShowInFolder(repo.id, path),
+                    }
+                  }
                   onOpen={(path) => onOpen(repo.id, path)}
                   strings={strings}
                 />
@@ -218,6 +258,7 @@ export function RepoFileSection({
   refreshToken,
   selectedPath,
   reveal = null,
+  actions,
   onOpen,
   strings,
 }: {
@@ -229,6 +270,7 @@ export function RepoFileSection({
   selectedPath: string | null;
   /** Reveal request addressed at this repository, or null. */
   reveal?: FileReveal | null;
+  actions?: FileTreeActions;
   onOpen: (path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -236,8 +278,17 @@ export function RepoFileSection({
   const [decorations, setDecorations] = useState<ReadonlyMap<string, FileStatusDecoration>>(new Map());
   const [failed, setFailed] = useState(false);
   const [truncated, setTruncated] = useState(false);
+  const key = expansionKey(target, repo.id);
   // Collapsed by default: a 5,000-entry repo would otherwise mount 5,000 rows.
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  // Restored from the session memory so a remount (repository list re-read,
+  // target switch) does not silently fold everything the reader had opened.
+  const [expanded, setExpanded] = useState<Set<string>>(
+    () => new Set(expansionMemory.get(key) ?? []),
+  );
+
+  useEffect(() => {
+    expansionMemory.set(key, expanded);
+  }, [key, expanded]);
 
   useEffect(() => {
     let cancelled = false;
@@ -252,8 +303,11 @@ export function RepoFileSection({
       ([result, decorations]) => {
         if (cancelled) return;
         if (!result.ok) {
+          // A refresh that fails (git lock, directory briefly gone) must not
+          // replace a tree the reader is working in with an error line. The old
+          // list stays until a read succeeds; only a first read has nothing.
           setFailed(true);
-          setFiles([]);
+          setFiles((previous) => previous ?? []);
           return;
         }
         setFiles(result.files);
@@ -316,7 +370,9 @@ export function RepoFileSection({
     });
   };
 
-  if (failed) return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loadFailed}</p>;
+  if (failed && files === null) {
+    return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loadFailed}</p>;
+  }
   if (files === null) return <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.loading}</p>;
 
   return (
@@ -329,6 +385,7 @@ export function RepoFileSection({
         reveal={reveal}
         onToggle={toggle}
         decorations={decorations}
+        actions={actions}
         onOpen={onOpen}
         strings={strings}
       />
