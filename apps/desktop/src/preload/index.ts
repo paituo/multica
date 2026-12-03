@@ -41,6 +41,7 @@ import {
   type ExplorerFileEntry,
   type ExplorerFilePair,
   type ExplorerRepoEntry,
+  type ExplorerRepoOptions,
   type ExplorerResult,
   type ExplorerRootInfo,
   type ExplorerTarget,
@@ -426,49 +427,54 @@ const desktopAPI = {
       ipcRenderer.invoke(EXPLORER_ROOT_INFO_CHANNEL),
     listFiles: (
       target: ExplorerTarget,
+      options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ files: string[]; truncated: boolean }>> =>
-      ipcRenderer.invoke(EXPLORER_LIST_FILES_CHANNEL, target),
+      ipcRenderer.invoke(EXPLORER_LIST_FILES_CHANNEL, target, options),
     readFile: (
       target: ExplorerTarget,
       path: string,
+      options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ content: ExplorerFileContent }>> =>
-      ipcRenderer.invoke(EXPLORER_READ_FILE_CHANNEL, target, path),
+      ipcRenderer.invoke(EXPLORER_READ_FILE_CHANNEL, target, path, options),
     readFileBytes: (
       target: ExplorerTarget,
       path: string,
+      options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ file: ExplorerFileBytes }>> =>
-      ipcRenderer.invoke(EXPLORER_READ_BYTES_CHANNEL, target, path),
-    gitStatus: (target: ExplorerTarget) =>
-      ipcRenderer.invoke(EXPLORER_GIT_STATUS_CHANNEL, target),
+      ipcRenderer.invoke(EXPLORER_READ_BYTES_CHANNEL, target, path, options),
+    gitStatus: (target: ExplorerTarget, options?: ExplorerRepoOptions) =>
+      ipcRenderer.invoke(EXPLORER_GIT_STATUS_CHANNEL, target, options),
     filePair: (
       target: ExplorerTarget,
       path: string,
-      options?: { base?: string | null },
+      options?: { base?: string | null } & ExplorerRepoOptions,
     ): Promise<ExplorerResult<ExplorerFilePair>> =>
       ipcRenderer.invoke(EXPLORER_FILE_PAIR_CHANNEL, target, path, options),
     filePairAt: (
       target: ExplorerTarget,
       path: string,
       rev: string,
+      options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<ExplorerFilePair>> =>
-      ipcRenderer.invoke(EXPLORER_FILE_PAIR_AT_CHANNEL, target, path, rev),
+      ipcRenderer.invoke(EXPLORER_FILE_PAIR_AT_CHANNEL, target, path, rev, options),
     fileHistory: (
       target: ExplorerTarget,
       path: string,
-      options?: { limit?: number },
+      options?: { limit?: number } & ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ revisions: ExplorerCommit[]; truncated: boolean }>> =>
       ipcRenderer.invoke(EXPLORER_FILE_HISTORY_CHANNEL, target, path, options),
     gitLog: (
       target: ExplorerTarget,
-      options?: { limit?: number },
+      options?: { limit?: number } & ExplorerRepoOptions,
     ): Promise<
       ExplorerResult<{ commits: ExplorerCommit[]; branch: string | null; truncated: boolean }>
     > => ipcRenderer.invoke(EXPLORER_GIT_LOG_CHANNEL, target, options),
     commitFiles: (
       target: ExplorerTarget,
       rev: string,
+      options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ files: ExplorerFileEntry[] }>> =>
-      ipcRenderer.invoke(EXPLORER_COMMIT_FILES_CHANNEL, target, rev),
+      ipcRenderer.invoke(EXPLORER_COMMIT_FILES_CHANNEL, target, rev, options),
     repos: (target: ExplorerTarget): Promise<ExplorerResult<{ repos: ExplorerRepoEntry[] }>> =>
       ipcRenderer.invoke(EXPLORER_REPOS_CHANNEL, target),
   } satisfies ExplorerApi,

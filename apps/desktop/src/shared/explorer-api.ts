@@ -24,6 +24,20 @@ export const EXPLORER_REPOS_CHANNEL = "explorer:repos";
 /** Which root a request is addressed to. */
 export type ExplorerTarget = "worktree" | "project";
 
+/**
+ * Which repository inside that root a request is addressed to.
+ *
+ * A task directory is not necessarily a repository: the daemon checks the
+ * repository out one level down (`workdir/<repo>`), so a task with a repository
+ * resource has a plain directory whose child *is* the git checkout. The window
+ * therefore lists every repository it finds (see `ExplorerRepoEntry.id`) and
+ * every request names the one it means.
+ *
+ * Omitted or `null` means the target root itself, which is what a task with no
+ * repository — or with the checkout at the root — uses.
+ */
+export type ExplorerRepoOptions = { repoId?: string | null };
+
 export type ExplorerFailureReason =
   | "no-root"
   | "no-git"
@@ -144,8 +158,15 @@ export type ExplorerFilePair = {
 
 export type ExplorerApi = {
   rootInfo: () => Promise<ExplorerResult<ExplorerRootInfo>>;
-  listFiles: (target: ExplorerTarget) => Promise<ExplorerResult<{ files: string[]; truncated: boolean }>>;
-  readFile: (target: ExplorerTarget, path: string) => Promise<ExplorerResult<{ content: ExplorerFileContent }>>;
+  listFiles: (
+    target: ExplorerTarget,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ files: string[]; truncated: boolean }>>;
+  readFile: (
+    target: ExplorerTarget,
+    path: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ content: ExplorerFileContent }>>;
   /**
    * Raw bytes of one file, for the media kinds. Separate from `readFile`
    * because the text path deliberately refuses binaries and anything over 2 MB,
@@ -154,36 +175,45 @@ export type ExplorerApi = {
   readFileBytes: (
     target: ExplorerTarget,
     path: string,
+    options?: ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ file: ExplorerFileBytes }>>;
-  gitStatus: (target: ExplorerTarget) => Promise<ExplorerResult<ExplorerChangeSet>>;
+  gitStatus: (
+    target: ExplorerTarget,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<ExplorerChangeSet>>;
   filePair: (
     target: ExplorerTarget,
     path: string,
-    options?: { base?: string | null },
+    options?: { base?: string | null } & ExplorerRepoOptions,
   ) => Promise<ExplorerResult<ExplorerFilePair>>;
   /** The same file at one commit against its direct parent. */
   filePairAt: (
     target: ExplorerTarget,
     path: string,
     rev: string,
+    options?: ExplorerRepoOptions,
   ) => Promise<ExplorerResult<ExplorerFilePair>>;
   /** Commit history for one file, newest first (`git log --follow`). */
   fileHistory: (
     target: ExplorerTarget,
     path: string,
-    options?: { limit?: number },
+    options?: { limit?: number } & ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ revisions: ExplorerCommit[]; truncated: boolean }>>;
   /** Recent commits of the repository, for the source-control graph. */
   gitLog: (
     target: ExplorerTarget,
-    options?: { limit?: number },
+    options?: { limit?: number } & ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ commits: ExplorerCommit[]; branch: string | null; truncated: boolean }>>;
   /** Files a single commit touched, with line counts. */
   commitFiles: (
     target: ExplorerTarget,
     rev: string,
+    options?: ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ files: ExplorerFileEntry[] }>>;
-  /** The root repository plus any submodules git reports. */
+  /**
+   * Every repository the target directory holds: the directory itself when it
+   * is one, otherwise the repositories found directly under it.
+   */
   repos: (target: ExplorerTarget) => Promise<ExplorerResult<{ repos: ExplorerRepoEntry[] }>>;
 };
 
@@ -208,12 +238,25 @@ export type ExplorerCommit = {
 
 /** A repository the SCM view can talk about. */
 export type ExplorerRepoEntry = {
-  /** `root` for the window's own target, `sub:<path>` for a submodule. */
+  /**
+   * `root` for the target directory itself, `dir:<name>` for a checkout found
+   * one level down (the daemon's layout: `workdir/<repo>`), `sub:<path>` for a
+   * submodule of the root repository. Never a path — the main process maps it
+   * back to a directory it already knows.
+   */
   id: string;
   label: string;
   /** Absolute path, display only — never round-tripped back into a request. */
   path: string;
+  /** Path relative to the target root, POSIX separators; empty for `root`. */
+  relativePath: string;
   isRoot: boolean;
+  /**
+   * False for a plain directory that holds no repository at all. Its files are
+   * still listed (the explorer falls back to reading the directory), but it has
+   * no branch, no changes and no history, so the SCM view leaves it out.
+   */
+  isRepo: boolean;
   branch: string | null;
   /** Uncommitted entries; `null` when git could not be read. */
   pending: number | null;

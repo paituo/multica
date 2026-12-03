@@ -614,3 +614,119 @@ describe("explorer:read-bytes", () => {
     expect(result).toMatchObject({ ok: false, reason: "no-root" });
   });
 });
+
+/**
+ * The shape a real task has: `workdir` is a plain directory and the checkout
+ * lives one level down. Everything here used to be unreadable — `git ls-files`
+ * run on `workdir` fails, so the file tree and the change list both came back
+ * empty with "failed to load".
+ */
+describe("a task directory whose checkout is a child", () => {
+  let container: string;
+  let checkout: string;
+
+  const childGit = (...args: string[]): string =>
+    execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
+
+  beforeAll(() => {
+    container = mkdtempSync(join(tmpdir(), "explorer-container-"));
+    checkout = join(container, "bowei-work-agent");
+    mkdirSync(checkout);
+    childGit("init", "-q", "-b", "main", ".");
+    childGit("config", "user.email", "test@multica.invalid");
+    childGit("config", "user.name", "Explorer Test");
+    childGit("config", "commit.gpgsign", "false");
+    childGit("config", "core.autocrlf", "false");
+    writeFileSync(join(checkout, "go.mod"), "module example.com/x\n");
+    writeFileSync(join(checkout, "README.md"), "# readme\n");
+    childGit("add", "-A");
+    childGit("commit", "-qm", "initial");
+    writeFileSync(join(checkout, "README.md"), "# readme, edited\n");
+    // Task metadata next to the checkout, exactly as the daemon leaves it.
+    mkdirSync(join(container, ".multica"));
+    writeFileSync(join(container, "AGENTS.md"), "# agents\n");
+  });
+
+  afterAll(() => {
+    rmSync(container, { recursive: true, force: true });
+  });
+
+  /** Point the window at the container instead of the shared fixture. */
+  function useContainer(): void {
+    registerExplorerRoots(WEB_CONTENTS_ID, {
+      worktree: container,
+      project: container,
+      branch: BASE_BRANCH,
+    });
+  }
+
+  it("lists the child checkout as the repository", async () => {
+    useContainer();
+    const result = await call<{
+      ok: true;
+      repos: { id: string; label: string; isRepo: boolean; branch: string | null; relativePath: string }[];
+    }>(EXPLORER_REPOS_CHANNEL, "worktree");
+
+    expect(result.repos).toHaveLength(1);
+    expect(result.repos[0]).toMatchObject({
+      id: "dir:bowei-work-agent",
+      label: "bowei-work-agent",
+      relativePath: "bowei-work-agent",
+      isRepo: true,
+      branch: "main",
+    });
+  });
+
+  it("lists the checkout's files when the request names it", async () => {
+    useContainer();
+    const result = await call<{ ok: true; files: string[] }>(EXPLORER_LIST_FILES_CHANNEL, "worktree", {
+      repoId: "dir:bowei-work-agent",
+    });
+    expect(result.files.sort()).toEqual(["README.md", "go.mod"]);
+  });
+
+  it("falls back to reading the directory when it is not a repository", async () => {
+    useContainer();
+    // No repoId: the container itself, which git knows nothing about. The
+    // listing is what used to be a "failed to load".
+    const result = await call<{ ok: true; files: string[] }>(EXPLORER_LIST_FILES_CHANNEL, "worktree");
+    expect(result.files).toContain("AGENTS.md");
+    expect(result.files).toContain("bowei-work-agent/README.md");
+    // `.multica` is task metadata, but it is not hidden from the reader either —
+    // what is skipped is git's own store, which lives inside the checkout.
+    expect(result.files.some((file) => file.startsWith("bowei-work-agent/.git/"))).toBe(false);
+  });
+
+  it("reads a file through the repository it belongs to", async () => {
+    useContainer();
+    const result = await call<{ ok: true; content: { kind: string; text: string } }>(
+      EXPLORER_READ_FILE_CHANNEL,
+      "worktree",
+      "README.md",
+      { repoId: "dir:bowei-work-agent" },
+    );
+    expect(result.content.text).toContain("readme, edited");
+  });
+
+  it("reports the child repository's own changes", async () => {
+    useContainer();
+    const result = await call<{ ok: true; entries: { path: string; status: string }[] }>(
+      EXPLORER_GIT_STATUS_CHANNEL,
+      "worktree",
+      { repoId: "dir:bowei-work-agent" },
+    );
+    expect(result.entries.find((entry) => entry.path === "README.md")?.status).toBe("M");
+  });
+
+  it("refuses a repository id that is not one it minted", async () => {
+    useContainer();
+    // `dir:` carries a relative path, so containment has to hold exactly as it
+    // does for a file path.
+    expect(
+      await call(EXPLORER_READ_FILE_CHANNEL, "worktree", "README.md", { repoId: "dir:../outside" }),
+    ).toEqual({ ok: false, reason: "outside-root" });
+    expect(
+      await call(EXPLORER_LIST_FILES_CHANNEL, "worktree", { repoId: "sub:../../etc" }),
+    ).toEqual({ ok: false, reason: "outside-root" });
+  });
+});

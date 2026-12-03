@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
-import { basename } from "node:path";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import {
   EXPLORER_COMMIT_FILES_CHANNEL,
@@ -207,18 +207,59 @@ async function rootsForWindow(event: IpcMainInvokeEvent): Promise<ExplorerRoots 
   return rootsByWindow.get(event.sender.id) ?? null;
 }
 
+/**
+ * The repository id a request names, taken from its options argument.
+ *
+ * Kept as a separate reader because every channel takes a different shape of
+ * options (`{ base }`, `{ limit }`, …) and the repository is orthogonal to all
+ * of them.
+ */
+function repoIdOf(options: unknown): string | null {
+  if (!options || typeof options !== "object") return null;
+  const value = (options as { repoId?: unknown }).repoId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** Case- and separator-insensitive comparison, for git's forward-slash paths. */
+function samePath(left: string, right: string): boolean {
+  const normalise = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const a = normalise(left);
+  const b = normalise(right);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+type ResolvedTarget = { root: string; target: ExplorerTarget; repoId: string | null };
+
 async function rootForTarget(
   roots: ExplorerRoots,
   target: unknown,
-): Promise<{ root: string; target: ExplorerTarget } | ExplorerFailure> {
+  repoId: string | null = null,
+): Promise<ResolvedTarget | ExplorerFailure> {
   // Anything that is not an explicit "project" request falls back to the
   // worktree, so a malformed argument can never reach the project directory.
   const kind: ExplorerTarget = target === "project" ? "project" : "worktree";
   const candidate = kind === "project" ? roots.project : roots.worktree;
   if (!candidate) return failure("no-root", `Target ${kind} has no directory`);
-  const dir = await existingDirectory(candidate);
-  if (!dir) return failure("not-a-directory", `${candidate} is gone`);
-  return { root: dir, target: kind };
+  const base = await existingDirectory(candidate);
+  if (!base) return failure("not-a-directory", `${candidate} is gone`);
+
+  if (repoId === null || repoId === "root") return { root: base, target: kind, repoId };
+
+  // Repository ids are addresses the main process minted, not paths: only the
+  // two prefixes `repos()` emits are accepted, and the result is re-checked for
+  // containment so a crafted id cannot reach another directory.
+  const relative = repoId.startsWith("dir:")
+    ? repoId.slice("dir:".length)
+    : repoId.startsWith("sub:")
+      ? repoId.slice("sub:".length)
+      : null;
+  if (!relative) return failure("outside-root", `Unknown repository ${repoId}`);
+
+  const inside = await resolveInside(base, relative);
+  if (typeof inside !== "string") return inside;
+  const dir = await existingDirectory(inside);
+  if (!dir) return failure("not-a-directory", `${inside} is gone`);
+  return { root: dir, target: kind, repoId };
 }
 
 // --- collectors -----------------------------------------------------------
@@ -451,49 +492,189 @@ async function collectCommitFiles(root: string, rev: string): Promise<ExplorerFi
   return parseNameStatus(nameStatusOut, parseNumstat(numstatOut));
 }
 
-async function collectRepos(root: string): Promise<ExplorerRepoEntry[]> {
-  const repos: ExplorerRepoEntry[] = [
-    {
-      id: "root",
-      label: basename(root),
-      path: root,
-      isRoot: true,
-      branch: await currentBranch(root),
-      pending: await countPending(root),
-      initialized: true,
-    },
-  ];
-
-  let statusOut = "";
+/**
+ * Is this directory itself the top of a working tree?
+ *
+ * `rev-parse --show-toplevel` alone is not enough: run inside a plain
+ * subdirectory of a repository it answers with the parent, which would make
+ * every task directory look like a checkout of whatever encloses it.
+ */
+async function isRepoRoot(dir: string): Promise<boolean> {
   try {
-    statusOut = await git(root, ["submodule", "status", "--recursive"]);
+    const top = (await git(dir, ["rev-parse", "--show-toplevel"])).trim();
+    return top.length > 0 && samePath(top, dir);
   } catch {
-    // No `.gitmodules`, or git older than the flag: a root-only list is right.
-    // It is also the right answer when git's own shell helper is unusable —
-    // observed on Windows when PATH has no Git\usr\bin, where `git submodule`
-    // dies with "basename: command not found". A missing submodule row must not
-    // take the repository list down with it.
+    return false;
+  }
+}
+
+/**
+ * Directories one level down that hold a `.git` (a directory for an ordinary
+ * clone, a file for a `git worktree`).
+ *
+ * Dot-directories are skipped: the task directory's own metadata (`.multica`,
+ * `.opencode`) lives there, and a repository is not named that way in practice.
+ */
+async function checkoutChildren(base: string): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(base, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    try {
+      await stat(join(base, entry.name, ".git"));
+      names.push(entry.name);
+    } catch {
+      // Not a checkout — an ordinary folder next to one.
+    }
+  }
+  return names.sort((left, right) => left.localeCompare(right));
+}
+
+// --- file listing ---------------------------------------------------------
+
+/**
+ * Directories a plain listing skips. Only the two that would otherwise drown
+ * the tree: git's own object store, and an installed dependency tree.
+ */
+const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
+
+/**
+ * Files under a directory that is not a repository.
+ *
+ * `git ls-files` is the right answer for a checkout — it honours `.gitignore`
+ * in one call — but a task directory without a repository (`workdir` while the
+ * checkout sits in a child, or a task with no repository at all) makes it fail,
+ * and the explorer used to show "failed to load" for a directory full of files.
+ * Reading the directory is the fallback; symlinks are not followed, so a link
+ * loop cannot turn this into an infinite walk.
+ */
+async function listFilesFromDisk(root: string): Promise<{ files: string[]; truncated: boolean }> {
+  const files: string[] = [];
+
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    if (files.length > MAX_LISTED_FILES) return;
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (files.length > MAX_LISTED_FILES) return;
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (SKIPPED_DIRECTORIES.has(entry.name)) continue;
+        await walk(join(dir, entry.name), relative);
+      } else if (entry.isFile()) {
+        files.push(relative);
+      }
+    }
+  };
+
+  await walk(root, "");
+  files.sort();
+  const truncated = files.length > MAX_LISTED_FILES;
+  return { files: truncated ? files.slice(0, MAX_LISTED_FILES) : files, truncated };
+}
+
+/**
+ * Every repository the target directory holds.
+ *
+ * The daemon checks a task's repository out at `workdir/<repo>` and leaves
+ * `workdir` itself a plain directory, so "the root is the repository" is only
+ * one of two shapes. Both are reported the same way — one row per repository —
+ * and the renderer shows them as collapsible sections, the way VS Code lists
+ * the folders of a multi-root workspace. Submodules are listed only for the
+ * root repository: a nested checkout's own submodules would need a tree the
+ * source-control view has no room for.
+ */
+async function collectRepos(base: string): Promise<ExplorerRepoEntry[]> {
+  if (await isRepoRoot(base)) {
+    const repos: ExplorerRepoEntry[] = [
+      {
+        id: "root",
+        label: basename(base),
+        path: base,
+        relativePath: "",
+        isRoot: true,
+        isRepo: true,
+        branch: await currentBranch(base),
+        pending: await countPending(base),
+        initialized: true,
+      },
+    ];
+
+    let statusOut = "";
+    try {
+      statusOut = await git(base, ["submodule", "status", "--recursive"]);
+    } catch {
+      // No `.gitmodules`, or git older than the flag: a root-only list is right.
+      // It is also the right answer when git's own shell helper is unusable —
+      // observed on Windows when PATH has no Git\usr\bin, where `git submodule`
+      // dies with "basename: command not found". A missing submodule row must
+      // not take the repository list down with it.
+      return repos;
+    }
+
+    const seen = new Set<string>();
+    for (const module of parseSubmoduleStatus(statusOut)) {
+      if (seen.has(module.path)) continue;
+      seen.add(module.path);
+      // A submodule path comes from git, but it is still a path: containment is
+      // re-checked so a crafted `.gitmodules` cannot make us stat outside the
+      // task directory.
+      const inside = await resolveInside(base, module.path);
+      if (typeof inside !== "string") continue;
+      const initialized = module.state !== "uninitialized";
+      repos.push({
+        id: `sub:${module.path}`,
+        label: basename(module.path),
+        path: inside,
+        relativePath: module.path,
+        isRoot: false,
+        isRepo: true,
+        branch: initialized ? await currentBranch(inside) : null,
+        pending: initialized ? await countPending(inside) : null,
+        initialized,
+      });
+    }
     return repos;
   }
 
-  const seen = new Set<string>();
-  for (const module of parseSubmoduleStatus(statusOut)) {
-    if (seen.has(module.path)) continue;
-    seen.add(module.path);
-    // A submodule path comes from git, but it is still a path: containment is
-    // re-checked so a crafted `.gitmodules` cannot make us stat outside the
-    // task directory.
-    const inside = await resolveInside(root, module.path);
-    if (typeof inside !== "string") continue;
-    const initialized = module.state !== "uninitialized";
+  const children = await checkoutChildren(base);
+  if (children.length === 0) {
+    // A task with no repository resource. It still has files worth listing, so
+    // the row exists — with `isRepo: false`, which is what keeps it out of the
+    // source-control view instead of showing it as a broken repository.
+    return [
+      {
+        id: "root",
+        label: basename(base),
+        path: base,
+        relativePath: "",
+        isRoot: true,
+        isRepo: false,
+        branch: null,
+        pending: null,
+        initialized: true,
+      },
+    ];
+  }
+
+  const repos: ExplorerRepoEntry[] = [];
+  for (const name of children) {
+    const dir = join(base, name);
     repos.push({
-      id: `sub:${module.path}`,
-      label: basename(module.path),
-      path: inside,
+      id: `dir:${name}`,
+      label: name,
+      path: dir,
+      relativePath: name,
       isRoot: false,
-      branch: initialized ? await currentBranch(inside) : null,
-      pending: initialized ? await countPending(inside) : null,
-      initialized,
+      isRepo: true,
+      branch: await currentBranch(dir),
+      pending: await countPending(dir),
+      initialized: true,
     });
   }
   return repos;
@@ -621,10 +802,14 @@ export function setupExplorerIpc(): void {
 
   ipcMain.handle(
     EXPLORER_LIST_FILES_CHANNEL,
-    async (event, target: unknown): Promise<ExplorerResult<{ files: string[]; truncated: boolean }>> => {
+    async (
+      event,
+      target: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ files: string[]; truncated: boolean }>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
 
       try {
@@ -641,6 +826,15 @@ export function setupExplorerIpc(): void {
         const truncated = files.length > MAX_LISTED_FILES;
         return ok({ files: truncated ? files.slice(0, MAX_LISTED_FILES) : files, truncated });
       } catch (error) {
+        // Not a repository (the ordinary shape of a task directory): fall back
+        // to reading it, so a folder full of files is not reported as unreadable.
+        if (!(error instanceof Error && error.message === "git_not_found")) {
+          try {
+            return ok(await listFilesFromDisk(resolved.root));
+          } catch {
+            // Fall through to the git failure below.
+          }
+        }
         if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
         return failure("failed", error instanceof Error ? error.message : undefined);
       }
@@ -653,10 +847,11 @@ export function setupExplorerIpc(): void {
       event,
       target: unknown,
       path: unknown,
+      options: unknown,
     ): Promise<ExplorerResult<{ content: ExplorerFileContent }>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
 
       const inside = await resolveInside(resolved.root, path);
@@ -694,10 +889,11 @@ export function setupExplorerIpc(): void {
       event,
       target: unknown,
       path: unknown,
+      options: unknown,
     ): Promise<ExplorerResult<{ file: ExplorerFileBytes }>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
 
       // The same containment check as `readFile`: the only paths a renderer can
@@ -728,10 +924,14 @@ export function setupExplorerIpc(): void {
 
   ipcMain.handle(
     EXPLORER_GIT_STATUS_CHANNEL,
-    async (event, target: unknown): Promise<ExplorerResult<ExplorerChangeSet>> => {
+    async (
+      event,
+      target: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<ExplorerChangeSet>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
 
       try {
@@ -757,7 +957,7 @@ export function setupExplorerIpc(): void {
     ): Promise<ExplorerResult<ExplorerFilePair>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
       if (typeof path !== "string" || path.length === 0) return failure("outside-root");
 
@@ -831,10 +1031,11 @@ export function setupExplorerIpc(): void {
       target: unknown,
       path: unknown,
       rev: unknown,
+      options: unknown,
     ): Promise<ExplorerResult<ExplorerFilePair>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
       if (typeof path !== "string" || path.length === 0) return failure("outside-root");
       // A revision is interpolated into a `cat-file` spec (`<rev>:<path>`) and a
@@ -887,7 +1088,7 @@ export function setupExplorerIpc(): void {
     ): Promise<ExplorerResult<{ revisions: ExplorerCommit[]; truncated: boolean }>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
       if (typeof path !== "string" || path.length === 0) return failure("outside-root");
 
@@ -919,7 +1120,7 @@ export function setupExplorerIpc(): void {
     > => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
 
       const requested =
@@ -940,10 +1141,11 @@ export function setupExplorerIpc(): void {
       event,
       target: unknown,
       rev: unknown,
+      options: unknown,
     ): Promise<ExplorerResult<{ files: ExplorerFileEntry[] }>> => {
       const roots = await rootsForWindow(event);
       if (!roots) return failure("no-root");
-      const resolved = await rootForTarget(roots, target);
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
       if ("ok" in resolved) return resolved;
       if (typeof rev !== "string" || !/^[0-9a-f]{4,64}$/i.test(rev)) {
         return failure("failed", "Invalid revision");
