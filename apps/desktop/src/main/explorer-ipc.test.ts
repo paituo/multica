@@ -24,9 +24,16 @@ vi.mock("electron", () => ({
       handlers.set(channel, handler);
     }),
   },
+  // `show-in-folder` is the only channel that reaches the OS; both calls are
+  // recorded rather than performed so the suite can assert which one was used.
+  shell: {
+    showItemInFolder: vi.fn(),
+    openPath: vi.fn(async () => ""),
+  },
 }));
 
 const {
+  EXPLORER_ABSOLUTE_PATH_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
@@ -39,8 +46,10 @@ const {
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
+  EXPLORER_SHOW_IN_FOLDER_CHANNEL,
 } = await import("../shared/explorer-api");
 const { registerExplorerRoots, setupExplorerIpc, unregisterExplorerRoots } = await import("./explorer-ipc");
+const mockedShell = vi.mocked((await import("electron")).shell);
 
 const WEB_CONTENTS_ID = 4242;
 const event = { sender: { id: WEB_CONTENTS_ID } };
@@ -137,6 +146,8 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_COMMIT_FILES_CHANNEL,
         EXPLORER_REPOS_CHANNEL,
         EXPLORER_SEARCH_CHANNEL,
+        EXPLORER_ABSOLUTE_PATH_CHANNEL,
+        EXPLORER_SHOW_IN_FOLDER_CHANNEL,
       ].sort(),
     );
   });
@@ -823,5 +834,46 @@ describe("explorer:search", () => {
     expect(await call(EXPLORER_SEARCH_CHANNEL, "worktree", "  ")).toEqual(
       expect.objectContaining({ ok: false, reason: "invalid-query" }),
     );
+  });
+});
+
+describe("explorer:absolute-path / explorer:show-in-folder", () => {
+  it("resolves a relative path against the window's own root", async () => {
+    const result = await call<{ ok: true; absolutePath: string }>(
+      EXPLORER_ABSOLUTE_PATH_CHANNEL,
+      "worktree",
+      "src/app.ts",
+    );
+    expect(result.ok).toBe(true);
+    expect(result.absolutePath.endsWith(join("src", "app.ts"))).toBe(true);
+  });
+
+  it("keeps a deleted path copyable and refuses one outside the root", async () => {
+    // No `stat` on this channel: the removed side of a diff is still a path the
+    // reader may want to paste somewhere.
+    expect(
+      await call(EXPLORER_ABSOLUTE_PATH_CHANNEL, "worktree", "gone/old.ts"),
+    ).toEqual(expect.objectContaining({ ok: true }));
+    expect(await call(EXPLORER_ABSOLUTE_PATH_CHANNEL, "worktree", "../outside")).toEqual(
+      expect.objectContaining({ ok: false, reason: "outside-root" }),
+    );
+  });
+
+  it("selects an existing file in the OS file manager", async () => {
+    mockedShell.showItemInFolder.mockClear();
+    mockedShell.openPath.mockClear();
+    await call(EXPLORER_SHOW_IN_FOLDER_CHANNEL, "worktree", "src/app.ts");
+    expect(mockedShell.showItemInFolder).toHaveBeenCalledTimes(1);
+    expect(mockedShell.openPath).not.toHaveBeenCalled();
+    const target = mockedShell.showItemInFolder.mock.calls[0]?.[0] as string;
+    expect(target.endsWith(join("src", "app.ts"))).toBe(true);
+  });
+
+  it("opens the containing directory when the file is gone", async () => {
+    mockedShell.showItemInFolder.mockClear();
+    mockedShell.openPath.mockClear();
+    await call(EXPLORER_SHOW_IN_FOLDER_CHANNEL, "worktree", "gone/old.ts");
+    expect(mockedShell.showItemInFolder).not.toHaveBeenCalled();
+    expect(mockedShell.openPath).toHaveBeenCalledWith(expect.stringContaining("gone"));
   });
 });

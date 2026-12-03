@@ -21,6 +21,16 @@ export const EXPLORER_GIT_LOG_CHANNEL = "explorer:git-log";
 export const EXPLORER_COMMIT_FILES_CHANNEL = "explorer:commit-files";
 export const EXPLORER_REPOS_CHANNEL = "explorer:repos";
 export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
+/**
+ * Absolute on-disk path of one file, and its reveal in the OS file manager.
+ *
+ * Both exist for the tab context menu: "copy path" needs the absolute form,
+ * which only the main process knows, and "show in File Explorer" has to happen
+ * there. They take the same `target` + `path` + `repoId` addressing as every
+ * other channel, so neither accepts an absolute path from the renderer.
+ */
+export const EXPLORER_ABSOLUTE_PATH_CHANNEL = "explorer:absolute-path";
+export const EXPLORER_SHOW_IN_FOLDER_CHANNEL = "explorer:show-in-folder";
 
 /** Which root a request is addressed to. */
 export type ExplorerTarget = "worktree" | "project";
@@ -230,6 +240,23 @@ export type ExplorerApi = {
     query: string,
     options?: ExplorerSearchOptions,
   ) => Promise<ExplorerResult<ExplorerSearchResult>>;
+  /** Absolute on-disk path of one file, for the copy-path commands. */
+  absolutePath: (
+    target: ExplorerTarget,
+    path: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ absolutePath: string }>>;
+  /**
+   * Reveal one file in the OS file manager (Explorer / Finder), selecting it.
+   *
+   * A path that no longer exists — the left side of a diff for a deleted file —
+   * opens its directory instead, so the command still lands somewhere sensible.
+   */
+  showInFolder: (
+    target: ExplorerTarget,
+    path: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ absolutePath: string }>>;
 };
 
 /**

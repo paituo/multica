@@ -22,6 +22,7 @@ import {
 } from "../shared/issue-window";
 import type { ExplorerWindowRequest } from "../shared/explorer-window";
 import {
+  EXPLORER_ABSOLUTE_PATH_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
@@ -35,6 +36,7 @@ import {
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
+  EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerApi,
   type ExplorerCommit,
   type ExplorerFileBytes,
@@ -486,6 +488,18 @@ const desktopAPI = {
       options?: ExplorerSearchOptions,
     ): Promise<ExplorerResult<ExplorerSearchResult>> =>
       ipcRenderer.invoke(EXPLORER_SEARCH_CHANNEL, target, query, options),
+    absolutePath: (
+      target: ExplorerTarget,
+      path: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ absolutePath: string }>> =>
+      ipcRenderer.invoke(EXPLORER_ABSOLUTE_PATH_CHANNEL, target, path, options),
+    showInFolder: (
+      target: ExplorerTarget,
+      path: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ absolutePath: string }>> =>
+      ipcRenderer.invoke(EXPLORER_SHOW_IN_FOLDER_CHANNEL, target, path, options),
   } satisfies ExplorerApi,
   /** Tell main which workspace this main window shows (null while none). */
   reportWindowWorkspace: (workspaceSlug: string | null) =>

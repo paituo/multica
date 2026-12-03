@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { basename, dirname, join } from "node:path";
+import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import {
+  EXPLORER_ABSOLUTE_PATH_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
@@ -15,6 +16,7 @@ import {
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
+  EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerChangeSet,
   type ExplorerCommit,
   type ExplorerFailure,
@@ -1428,6 +1430,67 @@ export function setupExplorerIpc(): void {
         if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
         return failure("failed", error instanceof Error ? error.message : undefined);
       }
+    },
+  );
+
+  /**
+   * The absolute path behind a relative one.
+   *
+   * Exists so "copy path" can hand the reader something they can paste into a
+   * terminal. No `stat`: a deleted file still has a path worth copying.
+   */
+  ipcMain.handle(
+    EXPLORER_ABSOLUTE_PATH_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ absolutePath: string }>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
+      if ("ok" in resolved) return resolved;
+
+      const inside = await resolveInside(resolved.root, path);
+      if (typeof inside !== "string") return inside;
+      return ok({ absolutePath: inside });
+    },
+  );
+
+  /**
+   * Show one file in the OS file manager.
+   *
+   * Still read-only in the sense that matters — nothing in the task directory is
+   * written; it only asks Explorer/Finder to select that entry. A path that is
+   * gone (the removed side of a diff) opens its directory instead, because
+   * `showItemInFolder` on a missing path does nothing at all and the command
+   * would look broken.
+   */
+  ipcMain.handle(
+    EXPLORER_SHOW_IN_FOLDER_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ absolutePath: string }>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
+      if ("ok" in resolved) return resolved;
+
+      const inside = await resolveInside(resolved.root, path);
+      if (typeof inside !== "string") return inside;
+
+      try {
+        await stat(inside);
+        shell.showItemInFolder(inside);
+      } catch {
+        const error = await shell.openPath(dirname(inside));
+        if (error) return failure("not-found");
+      }
+      return ok({ absolutePath: inside });
     },
   );
 }
