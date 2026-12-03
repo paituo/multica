@@ -118,31 +118,55 @@ export type LspUnavailable = {
 
 export type LspConnectResult = { state: "ready"; connection: LspConnection } | LspUnavailable;
 
-let current: { key: string; connection: LspConnection } | null = null;
+/**
+ * One connection per module root, held by the viewers that use it.
+ *
+ * A window can have several Go tabs open at once, and in this repo those tabs
+ * can belong to different modules (the worktree has seven). A single
+ * module-scoped "current" connection made opening the second one tear down the
+ * first one's outline. So connections are pooled by resolved root and reference
+ * counted: the last viewer to release a root stops its client, and the main
+ * process's own registry decides when the server process dies.
+ */
+type Held = { connection: LspConnection; holders: number };
 
-/** The connection in use, if any. For UI that wants to hide Go-only affordances. */
-export function activeConnection(): LspConnection | null {
-  return current?.connection ?? null;
+const pooled = new Map<string, Held>();
+
+/** The connection in use for a root, if any. For UI that wants to hide Go-only affordances. */
+export function activeConnection(root?: string): LspConnection | null {
+  if (root) return pooled.get(root)?.connection ?? null;
+  return pooled.values().next().value?.connection ?? null;
 }
 
 /**
- * Attach to the server for `target`, or join the one already running.
+ * Attach to the server that owns `filePath`, or join the one already pooled for
+ * its module.
  *
- * `key` includes the target and repository because those decide which directory
- * the server is rooted at; two tabs of the same file must not fight over a
- * client, and two different repositories must not share one.
+ * The server's root is decided by the main process from the file's own path —
+ * the nearest `go.work` / `go.mod` above it — so two tabs of the same module
+ * share one client, while two checkouts in one worktree get separate ones.
+ * Callers must hand the returned connection back with `releaseLanguageServer`.
  */
 export async function connectLanguageServer(
   target: ExplorerTarget,
   repoId: string | null,
+  filePath: string | null,
 ): Promise<LspConnectResult> {
-  const key = `${target}\u0000${repoId ?? ""}`;
-  if (current?.key === key) return { state: "ready", connection: current.connection };
-  disconnectLanguageServer();
-
-  const attached = await window.desktopAPI.lsp.attach(target, repoId);
+  const attached = await window.desktopAPI.lsp.attach(target, repoId, filePath);
   if (!attached.ok) {
     return { state: "unavailable", reason: attached.reason, message: attached.message };
+  }
+
+  const existing = pooled.get(attached.root);
+  if (existing) {
+    // The registry hands back one handle per window and root, so this is the
+    // same session as the pooled connection's. Detaching the newcomer keeps the
+    // reference count honest if it ever is not.
+    if (existing.connection.sessionId !== attached.sessionId) {
+      window.desktopAPI.lsp.detach(attached.sessionId);
+    }
+    existing.holders += 1;
+    return { state: "ready", connection: existing.connection };
   }
 
   const reader = new IpcMessageReader(attached.sessionId);
@@ -194,14 +218,21 @@ export async function connectLanguageServer(
     };
   }
 
-  current = { key, connection };
+  pooled.set(attached.root, { connection, holders: 1 });
   return { state: "ready", connection };
 }
 
-export function disconnectLanguageServer(): void {
-  if (!current) return;
-  const { connection } = current;
-  current = null;
+/**
+ * Drop one viewer's claim on a connection. The client stops when the last one
+ * lets go; the server process itself is the main process's business.
+ */
+export function releaseLanguageServer(connection: LspConnection | null): void {
+  if (!connection) return;
+  const held = pooled.get(connection.root);
+  if (!held || held.connection !== connection) return;
+  held.holders -= 1;
+  if (held.holders > 0) return;
+  pooled.delete(connection.root);
   connection.dispose();
 }
 

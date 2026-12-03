@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Code, Copy, Eye } from "@multica/ui/icons";
 import {
   ContextMenu,
@@ -9,12 +9,18 @@ import {
 } from "@multica/ui/components/ui/context-menu";
 import { Markdown } from "@multica/ui/markdown";
 import type { ExplorerExternalOrigin, ExplorerTarget } from "../../../../shared/explorer-api";
+import type { LspFailureReason } from "../../../../shared/lsp-api";
 import { DEFAULT_CODE_FONT_SIZE, useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
+import { Breadcrumbs } from "./breadcrumbs";
 import { CodeToolbar } from "./code-toolbar";
+import { symbolChainAt } from "./document-symbols";
 import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
 import { FileStage } from "./file-stage";
 import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
-import { activeConnection, connectLanguageServer } from "./lsp-client";
+import { type LspConnection, connectLanguageServer, releaseLanguageServer } from "./lsp-client";
+import { OutlinePanel } from "./outline-panel";
+import { outlineFromText } from "./outline-from-text";
+import { type OutlineState, useDocumentSymbols } from "./use-document-symbols";
 import { PreviewFindBar } from "./preview-find-bar";
 import { useHighlightMatches, usePreviewMatches } from "./preview-find";
 import "./preview-find.css";
@@ -110,6 +116,14 @@ export function FileViewer({
   const modelRef = useRef<monaco.editor.ITextModel | null>(null);
   const modelSeq = useRef(0);
   /**
+   * The model on screen, mirrored into state. The symbol request has to re-run
+   * when the model is *replaced* (another file, or a refresh that rebuilt it) —
+   * a ref would not re-render anything.
+   */
+  const [activeModel, setActiveModel] = useState<monaco.editor.ITextModel | null>(null);
+  /** 0-based caret line: drives the breadcrumb chain and the outline highlight. */
+  const [caretLine, setCaretLine] = useState<number | null>(null);
+  /**
    * The editor may only be created after the VS Code service graph is up; the
    * effects below are keyed on this flag so they run a second time once it is.
    */
@@ -129,6 +143,8 @@ export function FileViewer({
   const zoomCode = useExplorerViewPrefs((pref) => pref.zoomCode);
   const previewPref = useExplorerViewPrefs((pref) => pref.markdownPreview);
   const setPreview = useExplorerViewPrefs((pref) => pref.setMarkdownPreview);
+  const outlineOpen = useExplorerViewPrefs((pref) => pref.outlineOpen);
+  const toggleOutline = useExplorerViewPrefs((pref) => pref.toggleOutline);
 
   const language = languageFor(path);
   const isMarkdown = language === "markdown";
@@ -289,6 +305,7 @@ export function FileViewer({
       editorRef.current = null;
       modelRef.current?.dispose();
       modelRef.current = null;
+      setActiveModel(null);
     };
   }, [hasText, monacoReady]);
 
@@ -315,7 +332,21 @@ export function FileViewer({
     modelRef.current = model;
     previous?.dispose();
     if (previous) editor.setScrollTop(scrollTop);
+    setActiveModel(model);
+    setCaretLine((editor.getPosition()?.lineNumber ?? 1) - 1);
   }, [text, language, path, monacoReady, absolutePath]);
+
+  // The caret is the breadcrumb's only input: it decides which enclosing
+  // symbols are on the trail. Re-subscribed per model so a stale editor cannot
+  // report a position from a document nobody is looking at.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !monacoReady) return;
+    const subscription = editor.onDidChangeCursorPosition((event) =>
+      setCaretLine(event.position.lineNumber - 1),
+    );
+    return () => subscription.dispose();
+  }, [monacoReady, activeModel]);
 
   /**
    * Jump to a search hit.
@@ -347,6 +378,14 @@ export function FileViewer({
    * addition, never a precondition.
    */
   const [lspState, setLspState] = useState<"idle" | "connecting" | "ready" | "unavailable">("idle");
+  /** Why it is unavailable, so the breadcrumb row can say it instead of nothing. */
+  const [lspReason, setLspReason] = useState<LspFailureReason | null>(null);
+  /**
+   * The live connection, held in state rather than read from the module-level
+   * `activeConnection()`: the symbol request and the F12 action both have to
+   * re-run when a server arrives, and a module variable triggers no render.
+   */
+  const [connection, setConnection] = useState<LspConnection | null>(null);
   /**
    * Standard-library and module files are outside every workspace view. gopls
    * would treat them as orphan documents, so they are read, highlighted and
@@ -355,17 +394,65 @@ export function FileViewer({
   const servicesGo = language === "go" && !external;
 
   useEffect(() => {
-    if (!monacoReady || !servicesGo) return;
+    // The server's root comes from the file's own path: a task worktree is a
+    // container and the `go.work` lives in the checkout inside it, so attaching
+    // on the window root indexes nothing. Wait for the absolute path, which is
+    // what the main process uses to find the module.
+    if (!monacoReady || !servicesGo || !absolutePath) return;
     let alive = true;
+    /** The claim this effect holds, released on cleanup or on a late arrival. */
+    let held: LspConnection | null = null;
     setLspState((previous) => (previous === "ready" ? previous : "connecting"));
-    void connectLanguageServer(target, repoId).then((result) => {
-      if (!alive) return;
-      setLspState(result.state === "ready" ? "ready" : "unavailable");
+    void connectLanguageServer(target, repoId, absolutePath).then((result) => {
+      if (!alive) {
+        // Resolved after the tab moved on: hand the claim straight back so the
+        // pooled client is not kept alive by a viewer nobody sees.
+        if (result.state === "ready") releaseLanguageServer(result.connection);
+        return;
+      }
+      if (result.state === "ready") {
+        held = result.connection;
+        setConnection(result.connection);
+        setLspReason(null);
+        setLspState("ready");
+        return;
+      }
+      setConnection(null);
+      setLspReason(result.reason);
+      setLspState("unavailable");
     });
     return () => {
       alive = false;
+      releaseLanguageServer(held);
+      setConnection(null);
     };
-  }, [monacoReady, servicesGo, target, repoId]);
+  }, [monacoReady, servicesGo, target, repoId, absolutePath]);
+
+  const outline = useDocumentSymbols(connection, activeModel, servicesGo && lspState === "ready");
+  /**
+   * Nothing from the server: scan the text instead.
+   *
+   * gopls only speaks Go, and most of this repo is TypeScript — without a
+   * fallback, every `.ts` tab would have an empty outline and the feature would
+   * look absent rather than partial. The scan is honest about being a scan (the
+   * panel says so); as soon as a server answers, its tree wins.
+   */
+  const scanned = useMemo(
+    () => outlineFromText(language, text ?? ""),
+    [language, text],
+  );
+  const symbols = outline.state.symbols.length > 0 ? outline.state.symbols : scanned;
+  const outlineState: OutlineState =
+    outline.state.symbols.length > 0
+      ? outline.state
+      : symbols.length > 0
+        ? { status: "ready", symbols, message: strings.outlineHeuristic }
+        : outline.state;
+  /**
+   * Caret → enclosing symbols. Only the chain matters to the breadcrumbs; the
+   * outline uses the same tree to highlight the row being read.
+   */
+  const chain = caretLine === null ? [] : symbolChainAt(symbols, caretLine);
 
   /**
    * F12 / Ctrl-click on a symbol.
@@ -377,9 +464,7 @@ export function FileViewer({
    */
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || lspState !== "ready" || !onOpenLocation) return;
-    const connection = activeConnection();
-    if (!connection) return;
+    if (!editor || !connection || !onOpenLocation) return;
 
     const jump = async (position: monaco.Position): Promise<void> => {
       const model = editor.getModel();
@@ -405,6 +490,10 @@ export function FileViewer({
       id: "explorer.goToDefinition",
       label: strings.goToDefinition,
       keybindings: [monaco.KeyCode.F12],
+      // VS Code files "Go to Definition" under the navigation group of the
+      // right-click menu; without a group it only exists in the command palette.
+      contextMenuGroupId: "navigation",
+      contextMenuOrder: 1.5,
       run: (instance) => {
         const position = instance.getPosition();
         if (position) void jump(position);
@@ -422,7 +511,7 @@ export function FileViewer({
       action.dispose();
       click.dispose();
     };
-  }, [lspState, onOpenLocation, strings.goToDefinition]);
+  }, [connection, onOpenLocation, strings.goToDefinition]);
 
   // Options are pushed, never re-created: `updateOptions` keeps the scroll
   // position and the find widget alive. This also covers the case where the
@@ -445,6 +534,26 @@ export function FileViewer({
   useEffect(() => {
     if (visible) editorRef.current?.layout();
   }, [visible]);
+
+  // The outline rail takes width away from the editor, which Monaco only learns
+  // about through an explicit layout — it sizes itself from its container once.
+  useEffect(() => {
+    if (visible && !previewing) editorRef.current?.layout();
+  }, [visible, previewing, outlineOpen, servicesGo]);
+
+  // VS Code's `Ctrl+Shift+O` ("Go to symbol in editor"): here it toggles the
+  // outline rail, which is the same list without a second focus trap.
+  useEffect(() => {
+    if (!hasText || previewing) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
+      if (event.key.toLowerCase() !== "o") return;
+      event.preventDefault();
+      toggleOutline();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasText, previewing, toggleOutline]);
 
   // VS Code's "open preview to the side"; here it flips the same pane.
   useEffect(() => {
@@ -486,10 +595,36 @@ export function FileViewer({
     void navigator.clipboard.writeText(path);
   }, [path]);
 
+  /** Move the caret to a symbol's declaration, in this file. */
+  const revealAt = useCallback((line: number, column: number) => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.revealLineInCenter(line + 1);
+    editor.setPosition({ lineNumber: line + 1, column: column + 1 });
+    editor.focus();
+  }, []);
+
   // --- render --------------------------------------------------------------
 
   const previewToggle =
     richAvailable && hasText ? { previewing, onChange: setRich } : undefined;
+
+  /**
+   * Why the symbol features are missing, in one word at the end of the trail.
+   * Silence here is what made the last round unreadable: an empty outline and a
+   * dead F12 look identical whether gopls is absent, the module was not found,
+   * or the server crashed.
+   */
+  const lspHint =
+    servicesGo && lspState === "unavailable"
+      ? lspReason === "no-module"
+        ? strings.noGoModule
+        : lspReason === "no-server"
+          ? strings.noGoServer
+          : strings.symbolServiceFailed
+      : null;
+
+  const outlineVisible = outlineOpen && hasText && !previewing;
 
   // Images, PDFs and media own their whole tab: no source to show, and Monaco's
   // toolbar (font size, wrap) means nothing to them.
@@ -510,9 +645,26 @@ export function FileViewer({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <CodeToolbar strings={strings} previewToggle={previewToggle} />
-      <ContextMenu>
-        <ContextMenuTrigger className="relative min-h-0 flex-1" render={<div />}>
+      <CodeToolbar
+        strings={strings}
+        previewToggle={previewToggle}
+        outlineToggle={
+          hasText && !previewing ? { open: outlineOpen, onToggle: toggleOutline } : undefined
+        }
+      />
+      {!previewing && (
+        <Breadcrumbs
+          path={path}
+          chain={chain}
+          onReveal={revealAt}
+          strings={strings}
+          hint={lspHint}
+        />
+      )}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <ContextMenu>
+            <ContextMenuTrigger className="relative min-h-0 flex-1" render={<div />}>
           {/* Kept mounted while previewing so the editor survives the toggle. */}
           <div
             ref={hostRef}
@@ -617,7 +769,18 @@ export function FileViewer({
             {strings.copyPath}
           </ContextMenuItem>
         </ContextMenuContent>
-      </ContextMenu>
+          </ContextMenu>
+        </div>
+        {outlineVisible && (
+          <OutlinePanel
+            state={outlineState}
+            activeLine={caretLine}
+            onReveal={revealAt}
+            onClose={toggleOutline}
+            strings={strings}
+          />
+        )}
+      </div>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ChevronsUpDown, Code, Columns2, Eye, Minus, Plus, Rows3, Space, WrapText } from "@multica/ui/icons";
+import { ChevronsUpDown, Code, Columns2, Eye, ListTree, Minus, Plus, Rows3, Space, WrapText } from "@multica/ui/icons";
 import { fontSizePercent, useExplorerViewPrefs, type DiffLayout } from "@/stores/explorer-view-prefs";
 import type { ExplorerStrings } from "./strings";
 
@@ -16,6 +16,7 @@ export function CodeToolbar({
   leading,
   layoutToggle,
   previewToggle,
+  outlineToggle,
 }: {
   strings: ExplorerStrings;
   /** Left-hand cluster, e.g. diff hunk navigation. */
@@ -28,6 +29,8 @@ export function CodeToolbar({
    * the editor title bar for exactly those.
    */
   previewToggle?: { previewing: boolean; onChange: (previewing: boolean) => void };
+  /** Renders the outline switch. File view only, and only when a symbol source exists. */
+  outlineToggle?: { open: boolean; onToggle: () => void };
 }) {
   const fontSize = useExplorerViewPrefs((state) => state.codeFontSize);
   const zoomCode = useExplorerViewPrefs((state) => state.zoomCode);
@@ -81,6 +84,16 @@ export function CodeToolbar({
               <Rows3 className="size-3" aria-hidden="true" />
             </ToolbarButton>
           </div>
+        )}
+        {outlineToggle && (
+          <ToolbarButton
+            label={strings.outlineToggle}
+            title={strings.outlineToggle}
+            onClick={outlineToggle.onToggle}
+            pressed={outlineToggle.open}
+          >
+            <ListTree className="size-3" aria-hidden="true" />
+          </ToolbarButton>
         )}
         <ToolbarButton label={strings.wordWrap} onClick={toggleWordWrap} pressed={wordWrap}>
           <WrapText className="size-3" aria-hidden="true" />
