@@ -275,7 +275,21 @@ export function DesktopNavigationProvider({
         void window.desktopAPI.openIssueWindow({ path, title });
       },
       openExplorerInNewWindow: (request) => {
-        void window.desktopAPI.openExplorerWindow(request);
+        // "Clicking does nothing" has three distinct causes — the button never
+        // reached the adapter, the main process refused the payload, or the
+        // window failed to appear — and the previous `void`ed promise made them
+        // indistinguishable. Log the verdict; a refusal also carries the
+        // payload so the offending field is visible.
+        void window.desktopAPI.openExplorerWindow(request).then(
+          (result) => {
+            if (result && result.ok === false) {
+              console.warn("[explorer] open refused:", result.reason, request);
+            }
+          },
+          (error: unknown) => {
+            console.warn("[explorer] open failed:", error, request);
+          },
+        );
       },
       workspacesInOtherWindows: () => [...otherWindowWorkspaces()],
       getShareableUrl: (path: string) => `${appUrl}${path}`,

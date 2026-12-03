@@ -1043,12 +1043,19 @@ if (!gotTheLock) {
 
     ipcMain.handle(EXPLORER_OPEN_CHANNEL, (event, request: unknown) => {
       if (!BrowserWindow.fromWebContents(event.sender)) {
+        devLog?.("explorer", "open ignored: sender is not a window");
         return { ok: false, reason: "invalid_request" } as const;
       }
+      // A rejected request used to be indistinguishable from "the button does
+      // nothing": the renderer drops the reply and no window appears. Log both
+      // the payload and the verdict so a failed click is diagnosable.
+      devLog?.("explorer", `open request ${JSON.stringify(request)}`);
       const context = parseExplorerWindowRequest(request);
       if (!context) {
+        devLog?.("explorer", "open rejected: request did not parse (needs a workspace issue path and one absolute root)");
         return { ok: false, reason: "invalid_request" } as const;
       }
+      devLog?.("explorer", `opening window for ${context.issueId} worktree=${context.worktree} project=${context.project}`);
       createExplorerWindow(context);
       return { ok: true } as const;
     });
