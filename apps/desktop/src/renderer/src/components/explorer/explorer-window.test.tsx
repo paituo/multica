@@ -387,6 +387,86 @@ describe("ExplorerWindow external tabs", () => {
   });
 });
 
+describe("ExplorerWindow navigation", () => {
+  it("splits the editor on Ctrl+\\ and unsplits on a second press", async () => {
+    await renderWindow();
+    await openTabAndSettle("file", "split.ts");
+    expect(screen.queryByRole("button", { name: strings.closeSplit })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
+    expect(await screen.findByRole("button", { name: strings.closeSplit })).toBeInTheDocument();
+    // The same file is now in two groups, so the viewer mounts twice.
+    expect(tabs.mounts.filter((path) => path === "split.ts")).toHaveLength(2);
+
+    fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
+    expect(screen.queryByRole("button", { name: strings.closeSplit })).not.toBeInTheDocument();
+    await flush();
+  });
+
+  it("walks back and forward with Alt+←/→", async () => {
+    await renderWindow();
+    await openTabAndSettle("file", "first.ts");
+    await openTabAndSettle("file", "second.ts");
+    expect(screen.getByTestId("viewer:second.ts")).toHaveAttribute("data-visible", "true");
+
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    expect(screen.getByTestId("viewer:first.ts")).toHaveAttribute("data-visible", "true");
+
+    // The forward branch survives the back step — that is the whole point of
+    // not recording history walks as new visits.
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    expect(screen.getByTestId("viewer:second.ts")).toHaveAttribute("data-visible", "true");
+    await flush();
+  });
+
+  it("cycles to the previously used tab on Ctrl+Tab", async () => {
+    await renderWindow();
+    await openTabAndSettle("file", "mru-one.ts");
+    await openTabAndSettle("file", "mru-two.ts");
+
+    fireEvent.keyDown(window, { key: "Tab", ctrlKey: true });
+    expect(screen.getByTestId("viewer:mru-one.ts")).toHaveAttribute("data-visible", "true");
+    await flush();
+  });
+
+  it("marks a preview tab in italics and pins it on double click", async () => {
+    await renderWindow();
+    act(() => {
+      useExplorerTabs.getState().open(
+        { id: explorerTabId("file", "peek.ts"), kind: "file", title: "peek.ts", path: "peek.ts" },
+        { preview: true },
+      );
+    });
+    const tab = await screen.findByRole("tab", { name: "peek.ts" });
+    expect(tab.querySelector(".italic")).not.toBeNull();
+
+    fireEvent.doubleClick(tab);
+    expect(useExplorerTabs.getState().tabs.find((item) => item.id === tab.id)?.preview).toBeUndefined();
+    expect(tab.querySelector(".italic")).toBeNull();
+    await flush();
+  });
+
+  it("closes preview tabs on Ctrl+K U and leaves the pinned ones alone", async () => {
+    await renderWindow();
+    await openTabAndSettle("file", "pinned.ts");
+    act(() => {
+      useExplorerTabs.getState().open(
+        { id: explorerTabId("file", "transient.ts"), kind: "file", title: "transient.ts", path: "transient.ts" },
+        { preview: true },
+      );
+    });
+    await flush();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "u" });
+
+    const ids = useExplorerTabs.getState().tabs.map((item) => item.id);
+    expect(ids).toContain("file:pinned.ts");
+    expect(ids).not.toContain(explorerTabId("file", "transient.ts"));
+    await flush();
+  });
+});
+
 describe("ExplorerWindow timeline", () => {
   it("puts the timeline under the file tree in the sidebar", async () => {
     await renderWindow();

@@ -23,11 +23,18 @@ const INDENT_PX = 12;
 
 /** Commands the tree's row menu needs; all path-relative, like every other view. */
 export type FileTreeActions = {
-  onOpen: (path: string) => void;
+  onOpen: (path: string, options?: FileOpenOptions) => void;
   onCopyPath: (path: string) => void;
   onCopyRelativePath: (path: string) => void;
   onShowInFolder: (path: string) => void;
 };
+
+/**
+ * A single click opens a file the way VS Code does: as a *preview* tab, which
+ * italics and is replaced by the next single click. A double click (or a menu
+ * command) opens it permanently.
+ */
+export type FileOpenOptions = { preview?: boolean };
 
 /**
  * Build a nested tree from the flat path list `git ls-files` returns. Paths use
@@ -104,7 +111,7 @@ export function FileTree({
   decorations?: ReadonlyMap<string, FileStatusDecoration>;
   /** Row context menu; omitted in tests and the visual harness. */
   actions?: FileTreeActions;
-  onOpen: (path: string) => void;
+  onOpen: (path: string, options?: FileOpenOptions) => void;
   strings: ExplorerStrings;
 }) {
   const filtered = useMemo(() => filterFilePaths(files, filter), [files, filter]);
@@ -329,7 +336,7 @@ function TreeRows({
   decorations?: ReadonlyMap<string, FileStatusDecoration>;
   changedDirs: ReadonlySet<string>;
   onToggle: (path: string) => void;
-  onOpen: (path: string) => void;
+  onOpen: (path: string, options?: FileOpenOptions) => void;
   actions?: FileTreeActions;
   strings: ExplorerStrings;
 }) {
@@ -343,7 +350,13 @@ function TreeRows({
         const row = (
             <button
               type="button"
-              onClick={() => (node.dir ? onToggle(node.path) : onOpen(node.path))}
+              onClick={() => (node.dir ? onToggle(node.path) : onOpen(node.path, { preview: true }))}
+              // VS Code's second half of the same gesture: a double click turns
+              // the preview tab into a permanent one. A directory row is left
+              // alone — double-clicking a folder there only re-toggles it.
+              onDoubleClick={() => {
+                if (!node.dir) onOpen(node.path, { preview: false });
+              }}
               // Roving tabindex: the tree container is the single tab stop, the
               // arrow keys move between rows (see `onKeyDown`). A row stays
               // focusable — `tabIndex={-1}` only removes it from tab order.
@@ -428,7 +441,7 @@ function TreeRows({
               <ContextMenu>
                 <ContextMenuTrigger render={row} />
                 <ContextMenuContent>
-                  <ContextMenuItem onClick={() => actions.onOpen(node.path)}>
+                  <ContextMenuItem onClick={() => actions.onOpen(node.path, { preview: false })}>
                     <FileText />
                     {strings.openFile}
                   </ContextMenuItem>

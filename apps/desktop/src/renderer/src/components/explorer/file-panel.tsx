@@ -10,7 +10,7 @@ import type {
   ExplorerRepoEntry,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
-import { FileTree, parentDirectories, type FileTreeActions } from "./file-tree";
+import { FileTree, parentDirectories, type FileOpenOptions, type FileTreeActions } from "./file-tree";
 import { FilterInput } from "./filter-input";
 import type { FileStatusDecoration } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
@@ -103,7 +103,7 @@ export function FilePanel({
     onCopyRelativePath: (path: string) => void;
     onShowInFolder: (repoId: string, path: string) => void;
   };
-  onOpen: (repoId: string, path: string) => void;
+  onOpen: (repoId: string, path: string, options?: FileOpenOptions) => void;
   strings: ExplorerStrings;
 }) {
   const [filter, setFilter] = useState("");
@@ -225,13 +225,13 @@ export function FilePanel({
                   reveal={repoReveal}
                   actions={
                     actions && {
-                      onOpen: (path) => onOpen(repo.id, path),
+                      onOpen: (path, options) => onOpen(repo.id, path, options),
                       onCopyPath: (path) => actions.onCopyPath(repo.id, path),
                       onCopyRelativePath: actions.onCopyRelativePath,
                       onShowInFolder: (path) => actions.onShowInFolder(repo.id, path),
                     }
                   }
-                  onOpen={(path) => onOpen(repo.id, path)}
+                  onOpen={(path, options) => onOpen(repo.id, path, options)}
                   strings={strings}
                 />
               </div>
@@ -271,7 +271,7 @@ export function RepoFileSection({
   /** Reveal request addressed at this repository, or null. */
   reveal?: FileReveal | null;
   actions?: FileTreeActions;
-  onOpen: (path: string) => void;
+  onOpen: (path: string, options?: FileOpenOptions) => void;
   strings: ExplorerStrings;
 }) {
   const [files, setFiles] = useState<string[] | null>(null);

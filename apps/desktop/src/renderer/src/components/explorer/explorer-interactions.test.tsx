@@ -339,17 +339,29 @@ describe("FileTree", () => {
     expect(screen.getByTitle("src/deep/util.ts")).not.toHaveTextContent(/[MAU]/);
   });
 
-  it("keeps directories closed until the caller expands them", () => {    const { onToggle } = renderTree();
+  it("keeps directories closed until the caller expands them", () => {
+    const { onToggle } = renderTree();
     expect(screen.queryByTitle("src/app.ts")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTitle("src"));
     expect(onToggle).toHaveBeenCalledWith("src");
   });
 
-  it("opens a file rather than toggling it", () => {
+  it("opens a file rather than toggling it, and asks for a preview tab", () => {
     const { onOpen } = renderTree(new Set(["src"]));
     fireEvent.click(screen.getByTitle("src/app.ts"));
-    expect(onOpen).toHaveBeenCalledWith("src/app.ts");
+    // A single click is a glance: VS Code opens it in the one preview tab.
+    expect(onOpen).toHaveBeenCalledWith("src/app.ts", { preview: true });
+  });
+
+  it("asks for a permanent tab on double click", () => {
+    const { onOpen } = renderTree(new Set(["src"]));
+    const row = screen.getByTitle("src/app.ts");
+    fireEvent.click(row);
+    fireEvent.doubleClick(row);
+    // The second gesture pins the tab instead of opening a second one, which is
+    // why both clicks report the same path with different intents.
+    expect(onOpen).toHaveBeenLastCalledWith("src/app.ts", { preview: false });
   });
 
   it("moves focus to the revealed row, so the reader can arrow away from it", () => {

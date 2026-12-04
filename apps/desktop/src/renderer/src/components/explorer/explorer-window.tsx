@@ -10,6 +10,7 @@ import {
 } from "react";
 import {
   BookOpen,
+  ChevronsUpDown,
   Copy,
   ExternalLink,
   FileText,
@@ -18,6 +19,7 @@ import {
   ListX,
   LocateFixed,
   Package,
+  Pin,
   RefreshCw,
   Search,
   X,
@@ -34,6 +36,14 @@ import {
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
 import { MulticaIcon } from "@multica/ui/components/common/multica-icon";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@multica/ui/components/ui/dropdown-menu";
 import type {
   ExplorerCommit,
   ExplorerDiffSide,
@@ -61,6 +71,13 @@ import { SearchPanel } from "./search-panel";
 import { SidebarResizer } from "./sidebar-resizer";
 import { useExplorerStrings, type ExplorerStrings } from "./strings";
 import { computeTabLabels } from "./tab-labels";
+import {
+  navigateHistory,
+  nextMru,
+  pushHistory,
+  pushMru,
+  type History,
+} from "./tab-history";
 import { locateInRepos } from "./repository-locate";
 import { diffTabKey, encodeDiffTarget, parseDiffTarget } from "./diff-target";
 import { FileTimeline } from "./timeline";
@@ -242,6 +259,9 @@ function ExplorerBody({
   const closeOtherTabs = useExplorerTabs((state) => state.closeOtherTabs);
   const closeTabsToRight = useExplorerTabs((state) => state.closeTabsToRight);
   const closeAllTabs = useExplorerTabs((state) => state.closeAll);
+  const closeUnpinnedTabs = useExplorerTabs((state) => state.closeUnpinned);
+  const moveTab = useExplorerTabs((state) => state.moveTab);
+  const promoteTab = useExplorerTabs((state) => state.promote);
   const activate = useExplorerTabs((state) => state.activate);
 
   // Restore once, then persist on every change. Scoped to this issue, and kept
@@ -336,14 +356,20 @@ function ExplorerBody({
   }, [target, refreshToken, strings]);
 
   const openFile = useCallback(
-    (repoId: string, path: string) => {
-      openTab({
-        id: explorerTabId("file", path, repoId),
-        kind: "file",
-        title: path,
-        path,
-        repoId,
-      });
+    (repoId: string, path: string, options?: { preview?: boolean }) => {
+      openTab(
+        {
+          id: explorerTabId("file", path, repoId),
+          kind: "file",
+          title: path,
+          path,
+          repoId,
+        },
+        // A tree click is a glance, so it opens as a preview tab; the second
+        // click of a double click, and every menu command, passes `false` and
+        // opens the file for good.
+        { preview: options?.preview !== false },
+      );
     },
     [openTab],
   );
@@ -460,6 +486,105 @@ function ExplorerBody({
 
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0];
   const activeIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTab?.id));
+
+  /**
+   * `Ctrl+\` — the second editor group.
+   *
+   * Only the tab id is stored: the split shows exactly one tab, and it is
+   * rendered from the same store, so the two groups can never disagree about a
+   * file's content. A split whose tab has since been closed falls back to
+   * nothing rather than to a blank pane.
+   */
+  const [splitId, setSplitId] = useState<string | null>(null);
+  const splitTab = splitId === null ? null : (tabs.find((tab) => tab.id === splitId) ?? null);
+  useEffect(() => {
+    if (splitId !== null && !tabs.some((tab) => tab.id === splitId)) setSplitId(null);
+  }, [splitId, tabs]);
+
+  /**
+   * `Alt+←/→` and `Ctrl+Tab`.
+   *
+   * Two refs, because the two orders are different (see `tab-history.ts`).
+   * `navigating` is what stops a history walk from being recorded as a new
+   * visit — without it `Alt+→` could never fire: going back would truncate the
+   * forward branch before the reader reached it.
+   */
+  const historyRef = useRef<History>({ entries: [], index: -1 });
+  const mruRef = useRef<string[]>([]);
+  const navigating = useRef(false);
+  useEffect(() => {
+    if (!activeTab) return;
+    mruRef.current = pushMru(mruRef.current, activeTab.id);
+    if (navigating.current) {
+      navigating.current = false;
+      return;
+    }
+    historyRef.current = pushHistory(historyRef.current, activeTab.id);
+  }, [activeTab]);
+
+  /**
+   * The navigation chords themselves.
+   *
+   * `Ctrl+K U` is a two-stroke chord in VS Code. Only the arming stroke is
+   * remembered here (for a second), which is enough for the one chord this
+   * window has and avoids a keybinding service for it.
+   */
+  const chordArmed = useRef<number | null>(null);
+  useEffect(() => {
+    const isOpen = (id: string) => tabs.some((tab) => tab.id === id);
+    const onKeyDown = (event: KeyboardEvent) => {
+      const bare = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        const step = event.key === "ArrowLeft" ? -1 : 1;
+        const result = navigateHistory(historyRef.current, step, isOpen);
+        historyRef.current = result.history;
+        // Nothing to go to: leave the history untouched and do not "navigate"
+        // to the tab already on screen.
+        if (!result.id) return;
+        navigating.current = true;
+        activate(result.id);
+        return;
+      }
+
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === "Tab") {
+        event.preventDefault();
+        const next = nextMru(mruRef.current, activeId, isOpen);
+        if (next) {
+          navigating.current = true;
+          activate(next);
+        }
+        return;
+      }
+
+      // `Ctrl+\`: split or unsplit. VS Code splits the editor you are looking
+      // at, which is the only sensible choice when the group holds one tab.
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === "\\") {
+        event.preventDefault();
+        setSplitId((current) => (current === null ? (activeId === TASK_TAB_ID ? null : activeId) : null));
+        return;
+      }
+
+      // Second stroke of `Ctrl+K U`.
+      if (bare && chordArmed.current !== null) {
+        const armedAt = chordArmed.current;
+        chordArmed.current = null;
+        if (event.key.toLowerCase() === "u" && Date.now() - armedAt < 1_500) {
+          event.preventDefault();
+          closeUnpinnedTabs();
+          return;
+        }
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        chordArmed.current = Date.now();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tabs, activeId, activate, closeUnpinnedTabs]);
 
   /** Stable across renders unless the repository list itself changes. */
   const repoLabelFor = useCallback(
@@ -643,6 +768,9 @@ function ExplorerBody({
         onCloseOthers={closeOtherTabs}
         onCloseRight={closeTabsToRight}
         onCloseAll={closeAllTabs}
+        onCloseUnpinned={closeUnpinnedTabs}
+        onMoveTab={moveTab}
+        onPromote={promoteTab}
         onCopyPath={(tab) => void copyTabPath(tab)}
         onCopyRelativePath={(tab) => void copyTabRelativePath(tab)}
         onRevealInFiles={revealTabInFiles}
@@ -794,18 +922,54 @@ function ExplorerBody({
              * editor keeps its scroll position, its find query and its undo
              * stack, which is what an editor tab is expected to do.
              */}
-            {tabs.map((tab) => (
-              <ExplorerTabPane
-                key={tab.id}
-                tab={tab}
-                visible={tab.id === activeTab?.id}
-                context={context}
-                target={target}
-                refreshToken={refreshToken}
-                strings={strings}
-                onOpenLocation={openLocation}
-              />
-            ))}
+            <div className="flex min-h-0 min-w-0 flex-1">
+              <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+                {tabs.map((tab) => (
+                  <ExplorerTabPane
+                    key={tab.id}
+                    tab={tab}
+                    visible={tab.id === activeTab?.id}
+                    context={context}
+                    target={target}
+                    refreshToken={refreshToken}
+                    strings={strings}
+                    onOpenLocation={openLocation}
+                  />
+                ))}
+              </div>
+              {/* `Ctrl+\`: the second group. It shows one tab, chosen when the
+                  split was made; switching it is a matter of splitting again. */}
+              {splitTab && (
+                <div className="flex min-w-0 flex-1 flex-col border-l border-border">
+                  <div className="flex h-7 shrink-0 items-center gap-1 border-b border-border/60 px-2 text-[11px] text-muted-foreground">
+                    <span className="min-w-0 flex-1 truncate">{splitTab.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => setSplitId(null)}
+                      className="rounded p-0.5 hover:bg-accent"
+                      aria-label={strings.closeSplit}
+                      title={strings.closeSplit}
+                    >
+                      <X className="size-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                    <ExplorerTabPane
+                      // A distinct key: the same file may be on both sides, and
+                      // two panes must not share one React instance.
+                      key={`split:${splitTab.id}`}
+                      tab={splitTab}
+                      visible
+                      context={context}
+                      target={target}
+                      refreshToken={refreshToken}
+                      strings={strings}
+                      onOpenLocation={openLocation}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </section>
         </div>
       </div>
@@ -1102,6 +1266,9 @@ function ExplorerTabBar({
   onCloseOthers,
   onCloseRight,
   onCloseAll,
+  onCloseUnpinned,
+  onMoveTab,
+  onPromote,
   onCopyPath,
   onCopyRelativePath,
   onRevealInFiles,
@@ -1119,6 +1286,11 @@ function ExplorerTabBar({
   onCloseOthers: (id: string) => void;
   onCloseRight: (id: string) => void;
   onCloseAll: () => void;
+  onCloseUnpinned: () => void;
+  /** Drag-and-drop reorder; `position` decides which side of the target it lands on. */
+  onMoveTab: (id: string, targetId: string, position: "before" | "after") => void;
+  /** Double click: a preview tab becomes permanent. */
+  onPromote: (id: string) => void;
   onCopyPath: (tab: ExplorerTab) => void;
   onCopyRelativePath: (tab: ExplorerTab) => void;
   onRevealInFiles: (tab: ExplorerTab) => void;
@@ -1134,6 +1306,18 @@ function ExplorerTabBar({
    * opens, and the earlier tab has to grow a description too.
    */
   const labels = useMemo(() => computeTabLabels(tabs, repoLabel), [tabs, repoLabel]);
+
+  /**
+   * Drag-and-drop reorder state, kept here rather than in the store: where a tab
+   * *would* land is a hover effect, and writing it to the store on every
+   * `dragover` would persist a reorder the reader never committed.
+   */
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<{ id: string; position: "before" | "after" } | null>(null);
+  const endDrag = () => {
+    setDragId(null);
+    setDropAt(null);
+  };
 
   /**
    * Roving tabindex across the strip, as the tab pattern expects: only the
@@ -1218,6 +1402,36 @@ function ExplorerTabBar({
               tabIndex={active ? 0 : -1}
               title={tab.path ?? tab.title}
               onClick={() => onActivate(tab.id)}
+              // VS Code's "keep open": a double click on a preview tab (or on
+              // any tab, which is already permanent) pins it.
+              onDoubleClick={() => onPromote(tab.id)}
+              // The task tab is the window's anchor and stays first, so it is
+              // neither draggable nor a drop target.
+              draggable={closable}
+              onDragStart={(event) => {
+                if (!closable) return;
+                setDragId(tab.id);
+                event.dataTransfer.effectAllowed = "move";
+                // Firefox refuses to start a drag without payload.
+                event.dataTransfer.setData("text/plain", tab.id);
+              }}
+              onDragEnd={endDrag}
+              onDragOver={(event) => {
+                if (!closable || !dragId || dragId === tab.id) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                const rect = event.currentTarget.getBoundingClientRect();
+                setDropAt({
+                  id: tab.id,
+                  position: event.clientX < rect.left + rect.width / 2 ? "before" : "after",
+                });
+              }}
+              onDrop={(event) => {
+                if (!dragId || dragId === tab.id) return;
+                event.preventDefault();
+                onMoveTab(dragId, tab.id, dropAt?.position ?? "before");
+                endDrag();
+              }}
               // A div does not take focus on click the way a button does, and
               // the arrow keys above need the strip to already hold focus.
               onMouseDown={(event) => event.currentTarget.focus()}
@@ -1237,8 +1451,20 @@ function ExplorerTabBar({
                 active
                   ? "bg-background text-foreground shadow-sm ring-1 ring-border"
                   : "text-muted-foreground/80 hover:bg-accent/60 hover:text-foreground",
+                // The tab being dragged fades so the drop indicator, not the
+                // ghost, is what the reader tracks.
+                dragId === tab.id ? "opacity-40" : "",
               ].join(" ")}
             >
+              {dropAt?.id === tab.id && (
+                <span
+                  className={[
+                    "pointer-events-none absolute inset-y-1 w-[2px] rounded-full bg-primary",
+                    dropAt.position === "before" ? "-left-1" : "-right-1",
+                  ].join(" ")}
+                  aria-hidden="true"
+                />
+              )}
               {active && (
                 <span
                   className="pointer-events-none absolute inset-x-1 top-0 h-[2px] rounded-full bg-primary"
@@ -1268,7 +1494,16 @@ function ExplorerTabBar({
                   {badge}
                 </span>
               )}
-              <span className="min-w-0 flex-1 truncate text-left">{label.name}</span>
+              {/* Italics are VS Code's only tell that a tab is a preview — the
+                  one that will be replaced by the next single click. */}
+              <span
+                className={[
+                  "min-w-0 flex-1 truncate text-left",
+                  tab.preview === true ? "italic" : "",
+                ].join(" ")}
+              >
+                {label.name}
+              </span>
               {label.description && (
                 // VS Code's "distinguishing part": only present for a duplicate
                 // name, and deliberately quieter than the name itself.
@@ -1318,6 +1553,15 @@ function ExplorerTabBar({
                   <XCircle />
                   {strings.closeAll}
                 </ContextMenuItem>
+                <ContextMenuItem disabled={tabs.length <= 1} onClick={onCloseUnpinned}>
+                  <XCircle />
+                  {strings.closeUnmodified}
+                  <ContextMenuShortcut>{strings.shortcutCloseUnmodified}</ContextMenuShortcut>
+                </ContextMenuItem>
+                <ContextMenuItem disabled={tab.preview !== true} onClick={() => onPromote(tab.id)}>
+                  <Pin />
+                  {strings.pinTab}
+                </ContextMenuItem>
                 <ContextMenuSeparator />
                 <ContextMenuItem disabled={!hasPath} onClick={() => onCopyPath(tab)}>
                   <Copy />
@@ -1352,6 +1596,53 @@ function ExplorerTabBar({
           );
         })}
       </div>
+      {/*
+        VS Code's "Open Editors". The strip wraps instead of scrolling (see the
+        note above), so nothing is ever hidden — but a 20-tab strip is a place
+        where finding a file by eye is hopeless, and VS Code's own answer to that
+        is this list, not the scroll arrows that wrap made unnecessary.
+      */}
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <button
+              type="button"
+              className="mt-0.5 shrink-0 rounded-sm p-1 text-muted-foreground hover:bg-accent"
+              aria-label={strings.openEditors}
+              title={strings.openEditors}
+              style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
+            />
+          }
+        >
+          <ChevronsUpDown className="size-3.5" aria-hidden="true" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="max-h-80 w-72">
+          <DropdownMenuLabel>{strings.openEditors}</DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          {tabs.map((tab) => {
+            const label = labels.get(tab.id) ?? { name: tab.title, description: null };
+            return (
+              <DropdownMenuItem key={tab.id} onClick={() => onActivate(tab.id)}>
+                <span
+                  className={[
+                    "min-w-0 flex-1 truncate",
+                    tab.id === activeId ? "font-medium text-foreground" : "",
+                    tab.preview === true ? "italic" : "",
+                  ].join(" ")}
+                >
+                  {label.name}
+                </span>
+                {label.description && (
+                  <span className="shrink-0 text-[10px] text-muted-foreground/70">{label.description}</span>
+                )}
+                {tab.preview === true && (
+                  <span className="shrink-0 text-[10px] text-muted-foreground/70">{strings.previewTab}</span>
+                )}
+              </DropdownMenuItem>
+            );
+          })}
+        </DropdownMenuContent>
+      </DropdownMenu>
       <button
         type="button"
         onClick={onRefresh}
