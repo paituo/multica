@@ -35,12 +35,19 @@ protocols:
       - multica
 asarUnpack:
   - resources/**
-  # `@vscode/ripgrep` ships one compiled binary. Keeping it inside app.asar is
-  # not fatal — Electron 40 was measured running it straight out of the archive,
-  # at the same median cost as the unpacked copy (67 vs 70 ms on `rg --version`)
-  # — so this entry is a preference, not a correctness fix: it makes the binary a
-  # real file, so a search never depends on Electron materialising it out of the
-  # archive on our behalf.
+  # `@vscode/ripgrep` ships one compiled binary, and this entry is what makes
+  # it runnable at all. Measured on both Electron 44.9.3 (the version this app
+  # ships) and 40.2.1: `fs.existsSync()` on the in-archive path returns true,
+  # because the asar layer is transparent to `fs`, but `child_process.spawn()`
+  # on that same path fails with ENOENT. Only the real file under
+  # app.asar.unpacked executes. Drop this entry and every search in a packaged
+  # Windows build falls through to a PATH ripgrep or the built-in scanner.
+  #
+  # `unpackedBinaryPath()` in src/main/explorer/ripgrep.ts is the other half of
+  # the pair — the wrapper resolves `rgPath` into app.asar, and that function
+  # rewrites the first `app.asar` segment to `app.asar.unpacked`. Keep the two
+  # together: unpacking without the rewrite leaves a path that cannot run,
+  # and the rewrite without unpacking points at a file that does not exist.
   #
   # The glob covers two shapes on purpose. Since 1.18 the wrapper package is
   # pure JS and the binary lives in a per-platform optional dependency

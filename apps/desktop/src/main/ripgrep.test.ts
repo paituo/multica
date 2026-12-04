@@ -135,11 +135,12 @@ describe("buildRipgrepArgs", () => {
 
 describe("unpackedBinaryPath", () => {
   /**
-   * A preference, not a repair: measured on a real packaged build (Electron 40),
-   * a binary left *inside* app.asar still executed, at the same cost as its
-   * unpacked twin — so nothing here is rescuing a path that cannot run. What
-   * these pin is the transform choosing the real file when `asarUnpack` put one
-   * on disk, and leaving dev paths and already-unpacked paths untouched.
+   * A repair, not a preference: measured on a real packaged build, `existsSync`
+   * answers true for a path inside app.asar (the asar layer hides the archive)
+   * while `spawn` on that same path fails with ENOENT — on Electron 44.9.3 and
+   * on 40.2.1 alike. Only the `app.asar.unpacked` twin runs. These cases pin
+   * the transform that makes that rewrite, and that it leaves dev paths and
+   * already-unpacked paths untouched.
    */
   it("moves a Windows path out of the archive", () => {
     expect(
@@ -162,6 +163,17 @@ describe("unpackedBinaryPath", () => {
   it("does not append twice to a path that is already unpacked", () => {
     const already = "/opt/Multica/resources/app.asar.unpacked/node_modules/@vscode/ripgrep/bin/rg";
     expect(unpackedBinaryPath(already)).toBe(already);
+  });
+
+  it("only rewrites a whole `app.asar` segment, not a name that starts with it", () => {
+    // A sibling such as `app.asar-cache` or `app.asar.bak` is a different
+    // directory. Rewriting it would point the search at a path that does not
+    // exist, which reads as "ripgrep installed but never used".
+    const path =
+      "C:\\Users\\dev\\app.asar-cache\\resources\\app.asar\\node_modules\\@vscode\\ripgrep\\bin\\rg.exe";
+    expect(unpackedBinaryPath(path)).toBe(
+      "C:\\Users\\dev\\app.asar-cache\\resources\\app.asar.unpacked\\node_modules\\@vscode\\ripgrep\\bin\\rg.exe",
+    );
   });
 });
 
