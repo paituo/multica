@@ -6,6 +6,16 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
+    // A portable build must announce itself in the binary, not to whoever
+    // launched it: `MULTICA_PORTABLE_BUILD=1` is baked in here and read as the
+    // `__MULTICA_PORTABLE__` constant in src/main. That is what keeps the
+    // preview build on its own userData + single-instance lock (and away from
+    // its updater) even when someone double-clicks Multica.exe directly.
+    define: {
+      __MULTICA_PORTABLE__: JSON.stringify(
+        process.env.MULTICA_PORTABLE_BUILD === "1",
+      ),
+    },
   },
   preload: {
     // `@electron-toolkit/preload` must be bundled INTO the preload script:

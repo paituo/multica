@@ -215,6 +215,25 @@ describe("setupAutoUpdater", () => {
     expect(ctx.checkForUpdates).toHaveBeenCalledTimes(1);
   });
 
+  it("never checks for updates when the build disables the updater", async () => {
+    // The portable preview build has no installer of its own; downloading one
+    // would install over the coexisting client. The IPC surface must survive
+    // (the banner asks for state on mount) but nothing may be fetched.
+    setupAutoUpdater(() => [], { disabled: true });
+
+    await expect(invokeIpc("updater:check")).resolves.toEqual({
+      ok: true,
+      currentVersion: "0.3.17",
+      latestVersion: "0.3.17",
+      available: false,
+      downloadState: { status: "idle" },
+    });
+
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 + 5_000);
+    expect(ctx.checkForUpdates).not.toHaveBeenCalled();
+    expect(ctx.downloadUpdate).not.toHaveBeenCalled();
+  });
+
   it("skips startup and periodic checks when automatic updates are disabled", async () => {
     writeFileSync(
       updaterPreferencesPath(ctx.userDataPath),

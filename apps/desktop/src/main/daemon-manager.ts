@@ -24,6 +24,7 @@ import type {
 import { daemonStatusAlive } from "../shared/daemon-types";
 import { ensureManagedCli, managedCliPath } from "./cli-bootstrap";
 import { decideVersionAction } from "./version-decision";
+import { isPortableBuild } from "./portable-identity";
 import { createDaemonQuitHandler } from "./daemon-quit";
 import { quitConfirmationOptions, quitFailureOptions } from "./daemon-quit-dialogs";
 import { getEffectiveDialogLocale } from "./dialog-locale";
@@ -106,6 +107,12 @@ let cachedCliBinaryVersion: string | null | undefined = undefined;
 // busy executing tasks. The poll loop retries the check on each tick and
 // fires the restart once active_task_count drops to 0.
 let pendingVersionRestart = false;
+
+// One-shot log so a portable build states once, in the log, that it is a guest
+// on the profile rather than its owner. Without it, a version difference
+// between a preview build and the installed client looks like a bug someone
+// will "fix" by re-enabling the restart.
+let loggedPortableAttach = false;
 let targetApiBaseUrl: string | null = null;
 let activeProfile: ActiveProfile | null = null;
 // Recovery is intentionally process-local: it keeps a daemon alive while the
@@ -661,6 +668,23 @@ async function ensureRunningDaemonVersionMatches(): Promise<
   // as up-to-date — restartDaemon would no-op anyway, and skipping here avoids
   // a misleading "restarting daemon" log on every auto-start. #3916.
   if (isDaemonExternallyManaged(running?.os, normalizeHostOS(process.platform))) {
+    pendingVersionRestart = false;
+    return "ok";
+  }
+
+  // A portable preview build is a guest on this profile: the daemon it finds
+  // was almost certainly started by the installed client. Restarting it to
+  // match our bundled CLI would kill a process we did not start and hand the
+  // profile to a build the user may only be trying out. The version gate
+  // exists to keep *our own* daemon in step with our own binary — not to force
+  // a borrowed one to match. Attach and stay attached.
+  if (isPortableBuild()) {
+    if (!loggedPortableAttach) {
+      loggedPortableAttach = true;
+      console.log(
+        `[daemon] portable build: attaching to profile ${active.name} as a guest (running cli_version=${running?.cli_version ?? "unknown"}); version restarts are disabled`,
+      );
+    }
     pendingVersionRestart = false;
     return "ok";
   }

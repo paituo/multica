@@ -357,7 +357,21 @@ export function builderArgsForTarget(
 }
 
 function main() {
-  const passthrough = stripLeadingSeparator(process.argv.slice(2));
+  const argv = stripLeadingSeparator(process.argv.slice(2));
+  // `--portable` is consumed here, not by electron-builder: it only flips the
+  // build-time constant that gives the app its own userData directory and
+  // single-instance lock (see src/main/portable-identity.ts). Setting the env
+  // var in-process rather than requiring `FOO=1 pnpm …` keeps the script
+  // usable from cmd.exe/pnpm on Windows, where inline env syntax does not
+  // exist.
+  const portable = argv.includes("--portable");
+  const passthrough = argv.filter((token) => token !== "--portable");
+  if (portable) {
+    process.env.MULTICA_PORTABLE_BUILD = "1";
+    console.log(
+      "[package] portable build → own userData + lock, updater disabled, daemon attached as a guest",
+    );
+  }
   const parsed = parsePackageArgs(passthrough);
   const buildMatrix = resolveBuildMatrix(parsed);
   console.log(

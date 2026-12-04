@@ -75,6 +75,15 @@ export interface UpdaterDaemonGate {
 export interface SetupAutoUpdaterOptions {
   daemonGate?: UpdaterDaemonGate;
   platform?: NodeJS.Platform;
+  /**
+   * Register the IPC surface but never check, download, or install anything.
+   *
+   * Set for the portable preview build: its update would be a full NSIS
+   * installer, and running one replaces the coexisting installed client.
+   * The handlers must still exist because the renderer asks for the download
+   * state on mount — removing them turns startup into a rejected IPC call.
+   */
+  disabled?: boolean;
 }
 
 const BUSY_INSTALL_COPY: Record<
@@ -247,6 +256,7 @@ export function setupAutoUpdater(
     return pending;
   }
   const platform = options.platform ?? process.platform;
+  const updatesDisabled = options.disabled === true;
   // Only Windows locks a running executable against replacement; macOS and
   // Linux keep their existing update path untouched.
   const daemonGate = platform === "win32" ? (options.daemonGate ?? null) : null;
@@ -264,6 +274,7 @@ export function setupAutoUpdater(
   );
 
   const runAutomaticCheck = (errorMessage: string): void => {
+    if (updatesDisabled) return;
     void preferencesReady
       .then(() => {
         if (!automaticUpdatesEnabled) return;
@@ -277,6 +288,9 @@ export function setupAutoUpdater(
   // Arm the startup + periodic background checks. Idempotent: an already-armed
   // timer is left in place so re-enabling never stacks duplicate schedules.
   const scheduleBackgroundChecks = (): void => {
+    // Nothing to check for: a portable preview build is updated by replacing
+    // its folder, never by downloading an installer.
+    if (updatesDisabled) return;
     if (startupTimer === null && !startupCheckElapsed) {
       // Initial check shortly after startup so we don't block boot.
       startupTimer = setTimeout(() => {
@@ -451,6 +465,18 @@ export function setupAutoUpdater(
   );
 
   ipcMain.handle("updater:check", async (): Promise<ManualUpdateCheckResult> => {
+    // Report "nothing newer" instead of an error: the button exists in the UI,
+    // and a portable build genuinely has no update channel of its own.
+    if (updatesDisabled) {
+      const currentVersion = app.getVersion();
+      return {
+        ok: true,
+        currentVersion,
+        latestVersion: currentVersion,
+        available: false,
+        downloadState,
+      };
+    }
     try {
       const result = (await checkForUpdatesOnce()) as
         | { updateInfo: { version: string }; isUpdateAvailable?: boolean }

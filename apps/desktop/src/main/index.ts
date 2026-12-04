@@ -105,6 +105,7 @@ import {
 import { AuthSessionCoordinator } from "./auth-session-coordinator";
 import { PendingDesktopAuthManager } from "./auth-deep-link";
 import { MainWindowRegistry } from "./main-window-registry";
+import { markPortableBuild, resolveAppIdentity } from "./portable-identity";
 import {
   NotificationGate,
   parseNativeNotificationPayload,
@@ -174,6 +175,13 @@ if (process.platform !== "win32") {
 ignoreBrokenStdio();
 
 const PROTOCOL = "multica";
+// Injected by electron.vite.config.ts (`main.define`). `pnpm package --portable`
+// sets MULTICA_PORTABLE_BUILD=1; every other build gets `false`, so this is a
+// compile-time constant rather than a runtime env var — the portable identity
+// travels with the binary instead of with whoever launched it. The `typeof`
+// guard keeps this module evaluable under vitest, which has no define.
+const PORTABLE_BUILD =
+  typeof __MULTICA_PORTABLE__ !== "undefined" && __MULTICA_PORTABLE__;
 const devLog = is.dev ? createBestEffortDevLog() : undefined;
 
 // Where the main process parks a freeze/crash breadcrumb until the next
@@ -897,33 +905,38 @@ function createExplorerWindow(context: ExplorerWindowContext): void {
   loadRenderer(window);
 }
 
-// --- Dev / production isolation -------------------------------------------
-// Give dev mode a separate app name and userData path so it gets its own
+// --- Dev / preview / production isolation ---------------------------------
+// Give each build its own app name and userData path so it gets its own
 // single-instance lock file and doesn't conflict with the packaged production
 // app. Must run BEFORE requestSingleInstanceLock() because the lock location
 // is derived from the userData path. (Same approach VS Code uses for
 // Stable / Insiders coexistence.)
+//
+// Three namespaces, one decision table — see portable-identity.ts:
+//   dev     → "Multica Canary" (+ DESKTOP_APP_SUFFIX for parallel worktrees)
+//   preview → "Multica Preview", the portable build that must run *beside*
+//             an installed client rather than replace it
+//   stable  → "Multica", Electron's default userData, untouched
+const APP_IDENTITY = resolveAppIdentity({
+  isDev: is.dev,
+  portable: PORTABLE_BUILD,
+  appDataPath: app.getPath("appData"),
+  devSuffix: process.env.DESKTOP_APP_SUFFIX,
+});
 
-// DESKTOP_APP_SUFFIX lets parallel worktrees run dev Electron side-by-side
-// without fighting for the shared single-instance lock. The suffix is
-// appended to the app name + userData path, so each worktree gets its own
-// lock file. Default (no env var) keeps behavior unchanged — the common
-// single-worktree case still lands at "Multica Canary".
-const DEV_APP_NAME = process.env.DESKTOP_APP_SUFFIX
-  ? `Multica Canary ${process.env.DESKTOP_APP_SUFFIX}`
-  : "Multica Canary";
+// Published for modules that must not import this entry module (daemon-manager,
+// updater). Must happen before `whenReady`.
+if (APP_IDENTITY.portable) markPortableBuild();
 
-if (is.dev) {
-  app.setName(DEV_APP_NAME);
-  app.setPath("userData", join(app.getPath("appData"), DEV_APP_NAME));
-} else {
-  // Pin the production app name in code. Electron's Linux WM_CLASS is set
-  // from app.getName() when the first BrowserWindow is realized; the
-  // packaged ASAR's package.json `productName` already steers app.getName()
-  // to "Multica", but anchoring it here makes WM_CLASS ↔ StartupWMClass
-  // (declared in electron-builder.yml) survive a regression in
-  // productName / the build pipeline. Must run before requestSingleInstanceLock().
-  app.setName("Multica");
+// Pin the app name in code. Electron's Linux WM_CLASS is set from
+// app.getName() when the first BrowserWindow is realized; the packaged ASAR's
+// package.json `productName` already steers app.getName() to "Multica", but
+// anchoring it here makes WM_CLASS ↔ StartupWMClass (declared in
+// electron-builder.yml) survive a regression in productName / the build
+// pipeline. Must run before requestSingleInstanceLock().
+app.setName(APP_IDENTITY.name);
+if (APP_IDENTITY.userDataPath) {
+  app.setPath("userData", APP_IDENTITY.userDataPath);
 }
 
 // --- Protocol registration -----------------------------------------------
@@ -999,9 +1012,9 @@ if (!gotTheLock) {
       },
     });
 
-    electronApp.setAppUserModelId(
-      is.dev ? "ai.multica.desktop.dev" : "ai.multica.desktop",
-    );
+    // Distinct AppUserModelID per build so Windows groups the preview window
+    // apart from an installed 0.14.0 client sitting in the same taskbar.
+    electronApp.setAppUserModelId(APP_IDENTITY.appUserModelId);
 
     // macOS: replace the default Electron dock icon with the bundled logo
     // so the Canary dev build is visually distinct from a stock Electron
@@ -1318,6 +1331,11 @@ if (!gotTheLock) {
 
     // Register first so the update quit gate can block daemon autoStop.
     setupAutoUpdater(() => mainWindows.all(), {
+      // A portable preview build has no installer to update: electron-updater
+      // would download the NSIS package and run it, which *installs over* the
+      // coexisting client — the one thing this build must never do. Keep the
+      // IPC surface (the banner asks for state on mount) but never check.
+      disabled: APP_IDENTITY.portable,
       // Windows only (the updater ignores it elsewhere): stop the bundled
       // daemon before the installer runs so multica.exe is replaced. #8823
       daemonGate: {
