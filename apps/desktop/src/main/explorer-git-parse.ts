@@ -138,6 +138,24 @@ export function parseDecorations(decorations: string): string[] {
   return [...new Set(names)];
 }
 
+/**
+ * `git rev-list --left-right --count @{upstream}...HEAD` → `3\t1`.
+ *
+ * The left column counts what only the left side has, so for that ordering it
+ * is *behind* and the right column is *ahead*. Getting the two the wrong way
+ * round is invisible in a UI that only shows numbers, so the direction is
+ * asserted by `explorer-git-parse.test.ts` rather than remembered.
+ */
+export function parseLeftRightCount(output: string): { ahead: number; behind: number } {
+  const [left, right] = output.trim().split(/\s+/);
+  const behind = Number.parseInt(left ?? "", 10);
+  const ahead = Number.parseInt(right ?? "", 10);
+  return {
+    behind: Number.isFinite(behind) ? behind : 0,
+    ahead: Number.isFinite(ahead) ? ahead : 0,
+  };
+}
+
 export type SubmoduleStatus = {
   path: string;
   sha: string;

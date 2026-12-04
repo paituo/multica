@@ -15,6 +15,7 @@ import type {
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
 import { useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
+import { BranchCommitSections } from "./branch-sections";
 import { ChangeList } from "./change-list";
 import { CommitGraph } from "./commit-graph";
 import { FilterInput } from "./filter-input";
@@ -230,6 +231,16 @@ export function ChangesPanel({
                     strings={strings}
                   />
                 </div>
+                {/* Order is the story of the working tree, top to bottom:
+                    edits not yet committed, commits not yet pushed, commits
+                    pushed but still only on this branch, then older history. */}
+                <BranchCommitSections
+                  target={target}
+                  repoId={repo.id}
+                  refreshToken={refreshToken}
+                  onOpenCommitFile={(rev, path) => onOpenCommitFile(repo.id, rev, path)}
+                  strings={strings}
+                />
                 <CommitGraph
                   target={target}
                   repoId={repo.id}

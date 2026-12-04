@@ -18,6 +18,15 @@ export const EXPLORER_FILE_PAIR_CHANNEL = "explorer:file-pair";
 export const EXPLORER_FILE_PAIR_AT_CHANNEL = "explorer:file-pair-at";
 export const EXPLORER_FILE_HISTORY_CHANNEL = "explorer:file-history";
 export const EXPLORER_GIT_LOG_CHANNEL = "explorer:git-log";
+/**
+ * The three-way split of a branch's commits: nothing unpushed, unpushed, and
+ * the part of the branch that is already on the remote.
+ *
+ * `gitLog` answers "what happened recently" but cannot say whether a commit
+ * left the machine, and that is the question the source-control view was
+ * missing an answer to.
+ */
+export const EXPLORER_BRANCH_STATE_CHANNEL = "explorer:branch-state";
 export const EXPLORER_COMMIT_FILES_CHANNEL = "explorer:commit-files";
 export const EXPLORER_REPOS_CHANNEL = "explorer:repos";
 export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
@@ -251,6 +260,14 @@ export type ExplorerApi = {
     target: ExplorerTarget,
     options?: { limit?: number } & ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ commits: ExplorerCommit[]; branch: string | null; truncated: boolean }>>;
+  /**
+   * Where the branch stands against its upstream, and the two commit ranges
+   * that make "unpushed" and "already pushed" visible.
+   */
+  branchState: (
+    target: ExplorerTarget,
+    options?: { limit?: number } & ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<ExplorerBranchState>>;
   /** Files a single commit touched, with line counts. */
   commitFiles: (
     target: ExplorerTarget,
@@ -335,6 +352,44 @@ export type ExplorerCommit = {
   date: string;
   refs: string[];
   parents: string[];
+};
+
+/**
+ * A branch's position relative to the commit it tracks, plus the two commit
+ * ranges the source-control view renders as its own sections.
+ *
+ * The third range is the one that was missing: `base..@{upstream}` lists the
+ * commits that already reached the remote but exist only on this branch. They
+ * disappear once the branch is merged into the default branch, which is exactly
+ * what "本分支专有" means — there is nothing to filter out by hand.
+ *
+ * `base` is the fork point with the *default* branch (`origin/HEAD`), not with
+ * the upstream. The difference matters: with everything pushed, HEAD and the
+ * upstream are the same commit, their merge-base is HEAD, and a
+ * `merge-base..@{upstream}` range is empty — the section would blank out the
+ * moment the reader finished pushing.
+ *
+ * Every field degrades to something honest rather than to an error: no
+ * upstream → `upstream: null` and `pushedOnBranch: []`; detached HEAD →
+ * `branch: null` and no ranges at all; a repository without a remote → an empty
+ * `base` and the whole history as unpushed.
+ */
+export type ExplorerBranchState = {
+  branch: string | null;
+  /** Tracking ref as git names it, e.g. `origin/ework-112`. */
+  upstream: string | null;
+  /** Commits on HEAD that the upstream does not have yet. */
+  ahead: number;
+  /** Commits on the upstream that HEAD does not have yet. */
+  behind: number;
+  /** Fork point of HEAD and the default branch; where this branch's work starts. */
+  base: string | null;
+  /** `@{upstream}..HEAD`, newest first. */
+  unpushed: ExplorerCommit[];
+  /** `base..@{upstream}`, newest first — pushed, yet still branch-only. */
+  pushedOnBranch: ExplorerCommit[];
+  /** True when either list hit the requested ceiling. */
+  truncated: boolean;
 };
 
 /** A repository the SCM view can talk about. */

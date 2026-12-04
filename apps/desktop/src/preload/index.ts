@@ -32,6 +32,7 @@ import {
 } from "../shared/lsp-api";
 import {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
@@ -49,6 +50,7 @@ import {
   EXPLORER_SEARCH_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerApi,
+  type ExplorerBranchState,
   type ExplorerCommit,
   type ExplorerExternalFile,
   type ExplorerFileBytes,
@@ -494,6 +496,11 @@ const desktopAPI = {
     ): Promise<
       ExplorerResult<{ commits: ExplorerCommit[]; branch: string | null; truncated: boolean }>
     > => ipcRenderer.invoke(EXPLORER_GIT_LOG_CHANNEL, target, options),
+    branchState: (
+      target: ExplorerTarget,
+      options?: { limit?: number } & ExplorerRepoOptions,
+    ): Promise<ExplorerResult<ExplorerBranchState>> =>
+      ipcRenderer.invoke(EXPLORER_BRANCH_STATE_CHANNEL, target, options),
     commitFiles: (
       target: ExplorerTarget,
       rev: string,

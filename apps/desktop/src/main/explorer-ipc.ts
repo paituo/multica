@@ -4,6 +4,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
@@ -20,6 +21,7 @@ import {
   EXPLORER_SEARCH_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerChangeSet,
+  type ExplorerBranchState,
   type ExplorerCommit,
   type ExplorerExternalFile,
   type ExplorerFailure,
@@ -38,6 +40,7 @@ import {
 } from "../shared/explorer-api";
 import {
   parseCommitLog,
+  parseLeftRightCount,
   parseNameStatus,
   parseNumstat,
   parsePorcelain,
@@ -510,6 +513,138 @@ async function collectLog(
   const commits = parseCommitLog(out);
   const truncated = commits.length > limit;
   return { commits: truncated ? commits.slice(0, limit) : commits, branch, truncated };
+}
+
+/**
+ * Run git and answer null instead of throwing.
+ *
+ * The three-way split asks questions git refuses to answer in ordinary
+ * situations — a branch with no upstream, a repository with no remote, a
+ * detached HEAD. Those are states to describe, not failures, so each probe
+ * degrades to "that range is empty" and the caller decides what to say.
+ */
+async function gitQuiet(cwd: string, args: string[]): Promise<string | null> {
+  try {
+    return (await git(cwd, args)).trim();
+  } catch {
+    return null;
+  }
+}
+
+/** A commit range, newest first, capped: `limit + 1` records reveal truncation. */
+async function logRange(
+  root: string,
+  range: string | null,
+  limit: number,
+): Promise<{ commits: ExplorerCommit[]; truncated: boolean }> {
+  const out = await git(
+    root,
+    ["log", "-n", String(limit + 1), COMMIT_FORMAT, ...(range ? [range] : [])],
+  ).catch(() => "");
+  const commits = parseCommitLog(out);
+  const truncated = commits.length > limit;
+  return { commits: truncated ? commits.slice(0, limit) : commits, truncated };
+}
+
+/**
+ * The ref this branch most likely merges into: `origin/HEAD` (the clone's
+ * default branch) with two fallbacks for repositories that never ran
+ * `remote set-head` or renamed the branch by hand.
+ *
+ * Needed because the fork point with the *upstream* is the wrong baseline for
+ * "branch-only commits": once everything is pushed, HEAD and `@{upstream}` are
+ * the same commit, their merge-base is HEAD, and `base..@{upstream}` is empty —
+ * the section would go blank exactly when the reader most wants to see it.
+ * Forking from the default branch instead keeps those commits listed until the
+ * branch is merged, which is the "本分支专有" semantics being asked for.
+ */
+async function defaultBranchRef(root: string): Promise<string | null> {
+  for (const ref of ["origin/HEAD", "origin/main", "origin/master"]) {
+    if (await gitQuiet(root, ["rev-parse", "--verify", "--quiet", ref])) return ref;
+  }
+  return null;
+}
+
+/**
+ * The branch's three commit classes, as the source-control view shows them.
+ *
+ * Read-only and fetch-free on purpose: `@{upstream}` is a local ref, so a
+ * repository that has not been fetched shows the state as of the last fetch
+ * rather than blocking the panel on the network. The upstream name travels with
+ * the answer so the header can say `origin/ework-112` and the reader can tell.
+ */
+async function collectBranchState(root: string, limit: number): Promise<ExplorerBranchState> {
+  const branch = await currentBranch(root);
+  // Detached HEAD has no upstream to be ahead of; reporting "nothing unpushed"
+  // would be a lie, so no ranges are offered at all and the view falls back to
+  // the plain graph.
+  if (!branch) {
+    return {
+      branch: null,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      base: null,
+      unpushed: [],
+      pushedOnBranch: [],
+      truncated: false,
+    };
+  }
+
+  const [upstream, defaultRef] = await Promise.all([
+    gitQuiet(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
+    defaultBranchRef(root),
+  ]);
+
+  // Where this branch's own work starts. Falling back to the upstream keeps a
+  // repository without a recognisable default branch usable; the pushed list is
+  // then empty while in sync, which the view states rather than guesses around.
+  const base = await gitQuiet(root, ["merge-base", "HEAD", defaultRef ?? upstream ?? "HEAD"]);
+
+  if (!upstream) {
+    // Never pushed: every local commit is unpushed. `base` still bounds the
+    // list, so the section shows this branch's own work instead of the
+    // repository's whole history.
+    const range = base ? `${base}..HEAD` : "HEAD";
+    const [countOut, unpushed] = await Promise.all([
+      // The full count, not the capped list length: the header number is what
+      // tells the reader how much is sitting on their machine.
+      gitQuiet(root, ["rev-list", "--count", range]),
+      logRange(root, base ? `${base}..HEAD` : null, limit),
+    ]);
+    const ahead = countOut ? Number.parseInt(countOut, 10) : NaN;
+    return {
+      branch,
+      upstream: null,
+      ahead: Number.isFinite(ahead) ? ahead : unpushed.commits.length,
+      behind: 0,
+      base,
+      unpushed: unpushed.commits,
+      pushedOnBranch: [],
+      truncated: unpushed.truncated,
+    };
+  }
+
+  const [countsOut, unpushed, pushedOnBranch] = await Promise.all([
+    gitQuiet(root, ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
+    logRange(root, "@{upstream}..HEAD", limit),
+    // Without a fork point there is no way to separate "this branch's push"
+    // from "the remote's own commits", so the section stays empty rather than
+    // claiming the upstream's whole history was authored here.
+    base ? logRange(root, `${base}..@{upstream}`, limit) : Promise.resolve({ commits: [], truncated: false }),
+  ]);
+
+  const counts = countsOut ? parseLeftRightCount(countsOut) : { ahead: 0, behind: 0 };
+  return {
+    branch,
+    upstream,
+    ahead: counts.ahead,
+    behind: counts.behind,
+    base,
+    unpushed: unpushed.commits,
+    pushedOnBranch: pushedOnBranch.commits,
+    truncated: unpushed.truncated || pushedOnBranch.truncated,
+  };
 }
 
 async function collectFileHistory(
@@ -1379,6 +1514,30 @@ export function setupExplorerIpc(): void {
 
       try {
         return ok(await collectLog(resolved.root, clampLimit(requested, DEFAULT_LOG_LIMIT)));
+      } catch (error) {
+        if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
+        return failure("failed", error instanceof Error ? error.message : undefined);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    EXPLORER_BRANCH_STATE_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<ExplorerBranchState>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
+      if ("ok" in resolved) return resolved;
+
+      const requested =
+        options && typeof options === "object" ? (options as { limit?: unknown }).limit : undefined;
+
+      try {
+        return ok(await collectBranchState(resolved.root, clampLimit(requested, DEFAULT_LOG_LIMIT)));
       } catch (error) {
         if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
         return failure("failed", error instanceof Error ? error.message : undefined);
