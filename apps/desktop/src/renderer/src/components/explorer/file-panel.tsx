@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  ArrowUpDown,
   ChevronDown,
   ChevronRight,
   FolderGit2,
@@ -11,6 +12,12 @@ import type {
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
 import { FileTree, parentDirectories, type FileOpenOptions, type FileTreeActions } from "./file-tree";
+import {
+  nextFileSortMode,
+  readFileSortMode,
+  writeFileSortMode,
+  type FileSortMode,
+} from "./file-sort";
 import { FilterInput } from "./filter-input";
 import type { FileStatusDecoration } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
@@ -102,6 +109,8 @@ export function FilePanel({
     onCopyPath: (repoId: string, path: string) => void;
     onCopyRelativePath: (path: string) => void;
     onShowInFolder: (repoId: string, path: string) => void;
+    /** Batch copy for a multi-row selection; see `FileTreeActions`. */
+    onCopyPaths?: (repoId: string, paths: string[]) => void;
   };
   onOpen: (repoId: string, path: string, options?: FileOpenOptions) => void;
   strings: ExplorerStrings;
@@ -110,6 +119,20 @@ export function FilePanel({
   const [command, setCommand] = useState<TreeCommand>({ seq: 0, mode: "expand" });
   /** Collapsed sections, by repository id. Every section starts open. */
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  /**
+   * Within-directory order. Panel-level, like the filter: two checkouts open
+   * side by side that sorted differently would be indefensible. Persisted,
+   * because a sort order is a preference rather than a scroll position.
+   */
+  const [sortMode, setSortMode] = useState<FileSortMode>(() => readFileSortMode());
+
+  const cycleSort = () => {
+    const next = nextFileSortMode(sortMode);
+    // Written outside the state updater: `setState` may run it twice, and a
+    // preference should be written once.
+    writeFileSortMode(next);
+    setSortMode(next);
+  };
 
   const toggleSection = (id: string) => {
     setCollapsed((previous) => {
@@ -165,7 +188,17 @@ export function FilePanel({
             clearLabel={strings.clearFilter}
           />
         </div>
-        {/* VS Code's explorer title bar has these two next to the filter. */}
+        {/* VS Code's explorer title bar puts these next to the filter; the sort
+            switch is the same "one panel, one setting" scope as the other two —
+            it applies to every section at once. */}
+        <TreeActionButton
+          label={`${strings.fileSort}: ${
+            sortMode === "type" ? strings.fileSortType : strings.fileSortName
+          }`}
+          onClick={cycleSort}
+        >
+          <ArrowUpDown className="size-3" aria-hidden="true" />
+        </TreeActionButton>
         <TreeActionButton
           label={strings.expandAll}
           onClick={() => setCommand((previous) => ({ seq: previous.seq + 1, mode: "expand" }))}
@@ -218,6 +251,7 @@ export function FilePanel({
                   repo={repo}
                   filter={filter}
                   command={command}
+                  sortMode={sortMode}
                   refreshToken={refreshToken}
                   selectedPath={
                     selected && revealTargets(selected.repoId, repo.id) ? selected.path : null
@@ -229,6 +263,9 @@ export function FilePanel({
                       onCopyPath: (path) => actions.onCopyPath(repo.id, path),
                       onCopyRelativePath: actions.onCopyRelativePath,
                       onShowInFolder: (path) => actions.onShowInFolder(repo.id, path),
+                      onCopyPaths: actions.onCopyPaths
+                        ? (paths) => actions.onCopyPaths?.(repo.id, paths)
+                        : undefined,
                     }
                   }
                   onOpen={(path, options) => onOpen(repo.id, path, options)}
@@ -255,6 +292,7 @@ export function RepoFileSection({
   repo,
   filter,
   command,
+  sortMode = "name",
   refreshToken,
   selectedPath,
   reveal = null,
@@ -266,6 +304,8 @@ export function RepoFileSection({
   repo: ExplorerRepoEntry;
   filter: string;
   command: TreeCommand;
+  /** Within-directory order, decided by the panel. */
+  sortMode?: FileSortMode;
   refreshToken: number;
   selectedPath: string | null;
   /** Reveal request addressed at this repository, or null. */
@@ -383,6 +423,7 @@ export function RepoFileSection({
         filter={filter}
         expanded={expanded}
         reveal={reveal}
+        sortMode={sortMode}
         onToggle={toggle}
         decorations={decorations}
         actions={actions}

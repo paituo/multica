@@ -338,6 +338,47 @@ describe("ExplorerWindow tab menu", () => {
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("/worktree/MUL-1/a.ts"));
     expect(absolutePath).toHaveBeenCalledWith("worktree", "a.ts", { repoId: null });
   });
+
+  it("copies every picked row, one absolute path per line, in the order shown", async () => {
+    const absolutePath = vi.fn((_target: string, path: string) =>
+      Promise.resolve({ ok: true, absolutePath: `/worktree/MUL-1/${path}` }),
+    );
+    vi.stubGlobal("desktopAPI", {
+      explorer: {
+        rootInfo,
+        listFiles,
+        gitStatus,
+        repos,
+        gitLog,
+        branchState,
+        fileHistory,
+        filePair,
+        absolutePath,
+      },
+      closeWindow: vi.fn(),
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+
+    await renderWindow();
+    const row = (path: string) =>
+      document.querySelector(`[data-tree-row][data-path="${path}"]`) as HTMLElement;
+
+    // Ctrl-click *downwards* — b.ts before a.ts — so the assertion below cannot
+    // be satisfied by click order.
+    fireEvent.click(row("b.ts"), { ctrlKey: true });
+    fireEvent.click(row("a.ts"), { ctrlKey: true });
+    fireEvent.contextMenu(row("b.ts"), { clientX: 40, clientY: 20, button: 2 });
+    fireEvent.click(await screen.findByText(`${strings.copySelectedPaths} (2)`));
+
+    await vi.waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("/worktree/MUL-1/a.ts\n/worktree/MUL-1/b.ts"),
+    );
+    // Both halves are resolved by the main process, which is what keeps a copy
+    // inside the task directory — a batch is not a string join on the renderer.
+    expect(absolutePath).toHaveBeenCalledWith("worktree", "a.ts", { repoId: "root" });
+    expect(absolutePath).toHaveBeenCalledWith("worktree", "b.ts", { repoId: "root" });
+  });
 });
 
 describe("ExplorerWindow external tabs", () => {

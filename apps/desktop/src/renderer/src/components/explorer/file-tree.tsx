@@ -4,7 +4,9 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { ChevronDown, ChevronRight, Copy, ExternalLink, FileText, FolderOpen } from "@multica/ui/icons";
 import {
@@ -14,6 +16,9 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
+import { compareNodes, type FileSortMode } from "./file-sort";
+import { orderedSelection, rangeSelected, toggleSelected } from "./file-selection";
+import { FileTypeIcon } from "./file-type-icon";
 import { statusColorClass, statusLetter, type FileStatusDecoration } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
 
@@ -27,6 +32,13 @@ export type FileTreeActions = {
   onCopyPath: (path: string) => void;
   onCopyRelativePath: (path: string) => void;
   onShowInFolder: (path: string) => void;
+  /**
+   * Copy several rows at once, in display order. Separate from `onCopyPath`
+   * because the absolute form of a path is resolved by the main process (that
+   * is what keeps a copy inside the task directory); a batch is therefore a
+   * batch of resolutions, not a string join.
+   */
+  onCopyPaths?: (paths: string[]) => void;
 };
 
 /**
@@ -40,8 +52,14 @@ export type FileOpenOptions = { preview?: boolean };
  * Build a nested tree from the flat path list `git ls-files` returns. Paths use
  * POSIX separators on every platform, so splitting on `/` is correct on Windows
  * too.
+ *
+ * `mode` only decides the order *within* one directory, and directories always
+ * come first: see `compareNodes`.
  */
-export function buildFileTree(files: readonly string[]): TreeNode[] {
+export function buildFileTree(
+  files: readonly string[],
+  mode: FileSortMode = "name",
+): TreeNode[] {
   const roots: TreeNode[] = [];
   const byPath = new Map<string, TreeNode>();
 
@@ -68,11 +86,9 @@ export function buildFileTree(files: readonly string[]): TreeNode[] {
     }
   }
 
+  const compare = compareNodes(mode);
   const sort = (nodes: TreeNode[]) => {
-    nodes.sort((left, right) => {
-      if (left.dir !== right.dir) return left.dir ? -1 : 1;
-      return left.name.localeCompare(right.name);
-    });
+    nodes.sort(compare);
     for (const node of nodes) if (node.children.length > 0) sort(node.children);
   };
   sort(roots);
@@ -85,6 +101,7 @@ export function FileTree({
   filter,
   expanded,
   reveal = null,
+  sortMode = "name",
   onToggle,
   decorations,
   actions,
@@ -106,6 +123,8 @@ export function FileTree({
    * its ancestors and cleared its filter; this only has to find the row.
    */
   reveal?: { path: string; seq: number; auto?: boolean } | null;
+  /** Within-directory order; folders always lead. Controlled by the panel. */
+  sortMode?: FileSortMode;
   onToggle: (path: string) => void;
   /** Git status per path; changed files get a coloured letter, as in VS Code. */
   decorations?: ReadonlyMap<string, FileStatusDecoration>;
@@ -115,7 +134,7 @@ export function FileTree({
   strings: ExplorerStrings;
 }) {
   const filtered = useMemo(() => filterFilePaths(files, filter), [files, filter]);
-  const tree = useMemo(() => buildFileTree(filtered), [filtered]);
+  const tree = useMemo(() => buildFileTree(filtered, sortMode), [filtered, sortMode]);
 
   // Directories that contain a change, so a collapsed folder still hints at
   // where the work is (VS Code tints the folder name instead of adding a letter).
@@ -124,6 +143,79 @@ export function FileTree({
   const containerRef = useRef<HTMLDivElement | null>(null);
   /** Sequence number of the reveal last scrolled to. */
   const revealedSeq = useRef(0);
+
+  /**
+   * The rows currently on screen, in display order.
+   *
+   * Read from the DOM for the same reason the arrow keys are: the recursive
+   * renderer already emits exactly the visible rows, so `querySelectorAll` *is*
+   * the ordering, and it stays correct when a folder is collapsed or the filter
+   * hides a branch — two things a flattened model would have to be kept in
+   * sync with. Range selection and "copy in the order shown" both need it.
+   */
+  const visibleRows = useCallback((): string[] => {
+    const container = containerRef.current;
+    if (!container) return [];
+    return Array.from(container.querySelectorAll<HTMLElement>("[data-tree-row]"))
+      .map((row) => row.dataset.path ?? "")
+      .filter(Boolean);
+  }, []);
+
+  /**
+   * Multi-row selection, kept separately from `selectedPath`.
+   *
+   * `selectedPath` is "the file the editor has open" — it comes from the tab
+   * strip and changes when a tab is clicked. The selection is "the rows the
+   * reader has picked" and only this tree changes it. They coincide after a
+   * plain click, which is why the row styling falls back to `selectedPath` when
+   * nothing has been picked here.
+   */
+  const [selection, setSelection] = useState<ReadonlySet<string>>(() => new Set());
+  /** Last clicked row: the fixed end of a Shift-click range. */
+  const anchor = useRef<string | null>(null);
+
+  const onRowClick = useCallback(
+    (node: TreeNode, event: ReactMouseEvent) => {
+      if (event.shiftKey && anchor.current) {
+        // Replace, do not merge, and do not open: dragging a range back and
+        // forth has to shrink it, and a Shift-click is about picking rows.
+        setSelection(rangeSelected(visibleRows(), anchor.current, node.path));
+        return;
+      }
+      if (event.metaKey || event.ctrlKey) {
+        setSelection((previous) => toggleSelected(previous, node.path));
+        anchor.current = node.path;
+        return;
+      }
+      setSelection(new Set([node.path]));
+      anchor.current = node.path;
+      if (node.dir) onToggle(node.path);
+      else onOpen(node.path, { preview: true });
+    },
+    [onOpen, onToggle, visibleRows],
+  );
+
+  /** The picked rows, in the order they appear — what a multi-copy emits. */
+  const selectedPathsInOrder = useCallback(
+    () => orderedSelection(visibleRows(), selection),
+    [selection, visibleRows],
+  );
+
+  /**
+   * Follow the open file.
+   *
+   * `selectedPath` changes when a *tab* is activated — by a reveal, a history
+   * jump, or a click in the tab strip — and the tree is expected to highlight
+   * whatever the editor is showing. Without this, picking a few rows and then
+   * switching tabs would leave the highlight on rows that are no longer open,
+   * and the reader would have no way to tell which is which. It resets the
+   * selection to that one file, exactly as VS Code does when a reveal lands.
+   */
+  useEffect(() => {
+    if (!selectedPath) return;
+    setSelection(new Set([selectedPath]));
+    anchor.current = selectedPath;
+  }, [selectedPath]);
 
   /**
    * Bring a revealed file into view.
@@ -259,6 +351,9 @@ export function FileTree({
         // collapsed would hide the very rows the reader asked for.
         forceOpen={filter.trim().length > 0}
         selectedPath={selectedPath}
+        selection={selection}
+        selectedPathsInOrder={selectedPathsInOrder}
+        onRowClick={onRowClick}
         decorations={decorations}
         changedDirs={changedDirs}
         onToggle={onToggle}
@@ -320,6 +415,9 @@ function TreeRows({
   expanded,
   forceOpen,
   selectedPath,
+  selection,
+  selectedPathsInOrder,
+  onRowClick,
   decorations,
   changedDirs,
   onToggle,
@@ -333,6 +431,9 @@ function TreeRows({
   /** Filtered trees are expanded wholesale — see the caller. */
   forceOpen: boolean;
   selectedPath: string | null;
+  selection: ReadonlySet<string>;
+  selectedPathsInOrder: () => string[];
+  onRowClick: (node: TreeNode, event: ReactMouseEvent) => void;
   decorations?: ReadonlyMap<string, FileStatusDecoration>;
   changedDirs: ReadonlySet<string>;
   onToggle: (path: string) => void;
@@ -344,13 +445,18 @@ function TreeRows({
     <>
       {nodes.map((node) => {
         const isOpen = forceOpen || expanded.has(node.path);
-        const isSelected = selectedPath === node.path;
+        // The picked rows win; with nothing picked, "selected" means "the file
+        // the editor has open", which is what a restore or a reveal leaves.
+        const isSelected =
+          selection.size > 0 ? selection.has(node.path) : selectedPath === node.path;
         const decoration = node.dir ? undefined : decorations?.get(node.path);
         const letter = decoration ? statusLetter(decoration.status, decoration.untracked) : null;
+        /** This row is one of several picked rows: the menu may act on all of them. */
+        const inMultiSelection = selection.size > 1 && selection.has(node.path);
         const row = (
             <button
               type="button"
-              onClick={() => (node.dir ? onToggle(node.path) : onOpen(node.path, { preview: true }))}
+              onClick={(event) => onRowClick(node, event)}
               // VS Code's second half of the same gesture: a double click turns
               // the preview tab into a permanent one. A directory row is left
               // alone — double-clicking a folder there only re-toggles it.
@@ -362,7 +468,7 @@ function TreeRows({
               // focusable — `tabIndex={-1}` only removes it from tab order.
               tabIndex={-1}
               aria-expanded={node.dir ? isOpen : undefined}
-              aria-selected={!node.dir ? isSelected : undefined}
+              aria-selected={isSelected}
               data-tree-row="true"
               data-path={node.path}
               data-depth={depth}
@@ -405,10 +511,10 @@ function TreeRows({
                   aria-hidden="true"
                 />
               ) : (
-                <FileText
-                  className={["size-3.5 shrink-0", statusColorClass(decoration?.status, decoration?.untracked)].join(" ")}
-                  aria-hidden="true"
-                />
+                // The glyph says *what the file is*; the git colour stays on the
+                // name and the letter, so "a modified TypeScript file" reads as
+                // two independent facts instead of one muddy tint.
+                <FileTypeIcon path={node.path} />
               )}
               <span
                 className={[
@@ -441,6 +547,22 @@ function TreeRows({
               <ContextMenu>
                 <ContextMenuTrigger render={row} />
                 <ContextMenuContent>
+                  {/*
+                   * A row inside a multi-row selection offers the batch copy
+                   * first, because that is what the reader meant by picking
+                   * several rows. The single-row commands stay below it: they
+                   * still act on *this* row, and hiding them would make the menu
+                   * change shape for no reason the reader can see.
+                   */}
+                  {inMultiSelection && actions.onCopyPaths && (
+                    <>
+                      <ContextMenuItem onClick={() => actions.onCopyPaths?.(selectedPathsInOrder())}>
+                        <Copy />
+                        {`${strings.copySelectedPaths} (${selection.size})`}
+                      </ContextMenuItem>
+                      <ContextMenuSeparator />
+                    </>
+                  )}
                   <ContextMenuItem onClick={() => actions.onOpen(node.path, { preview: false })}>
                     <FileText />
                     {strings.openFile}
@@ -469,6 +591,9 @@ function TreeRows({
                 expanded={expanded}
                 forceOpen={forceOpen}
                 selectedPath={selectedPath}
+                selection={selection}
+                selectedPathsInOrder={selectedPathsInOrder}
+                onRowClick={onRowClick}
                 decorations={decorations}
                 changedDirs={changedDirs}
                 onToggle={onToggle}

@@ -6,7 +6,7 @@ import type {
   ExplorerRepoEntry,
 } from "../../../../shared/explorer-api";
 import { ChangesPanel } from "./changes-panel";
-import { FileTree } from "./file-tree";
+import { FileTree, type FileTreeActions } from "./file-tree";
 import { EXPLORER_STRINGS } from "./strings";
 
 // These drive the components the way a reader does — click a section header,
@@ -462,5 +462,191 @@ describe("FileTree", () => {
     // On an open directory, left collapses it.
     fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
     expect(onToggle).toHaveBeenCalledWith("src/deep");
+  });
+});
+
+/**
+ * Ordering, glyphs and the three selection gestures.
+ *
+ * These are the parts of the tree a reader notices but a screenshot cannot
+ * check: which row is on top, whether a Ctrl-click quietly opened a file, and
+ * whether the clipboard copy came out in the order shown.
+ */
+describe("FileTree order, icons and selection", () => {
+  // Chosen so that name order and type order differ in every position, and so
+  // that the extensionless name and the `.md` land on opposite ends.
+  const files = ["src/app.ts", "src/app.go", "src/README.md", "src/Makefile"];
+  const expanded = new Set(["src"]);
+
+  /** Rows in display order — the only honest answer to "what is on top". */
+  function rowPaths(container: HTMLElement): string[] {
+    return Array.from(container.querySelectorAll<HTMLElement>("[data-tree-row]")).map(
+      (row) => row.dataset.path ?? "",
+    );
+  }
+
+  function renderTree(
+    options: {
+      sortMode?: "name" | "type";
+      actions?: FileTreeActions;
+    } = {},
+  ) {
+    const onToggle = vi.fn();
+    const onOpen = vi.fn();
+    const utils = render(
+      <FileTree
+        files={files}
+        selectedPath={null}
+        filter=""
+        expanded={expanded}
+        sortMode={options.sortMode}
+        onToggle={onToggle}
+        actions={options.actions}
+        onOpen={onOpen}
+        strings={strings}
+      />,
+    );
+    return { ...utils, onToggle, onOpen };
+  }
+
+  it("orders a folder by name by default", () => {
+    const { container } = renderTree();
+    // Case is a tertiary difference in ICU collation, so the lowercase names
+    // come first: app.go, app.ts, Makefile, README.md.
+    expect(rowPaths(container)).toEqual([
+      "src",
+      "src/app.go",
+      "src/app.ts",
+      "src/Makefile",
+      "src/README.md",
+    ]);
+  });
+
+  it("regroups the same folder by extension when asked", () => {
+    const { container } = renderTree({ sortMode: "type" });
+    // Extensionless first, then go, md, ts — which is the point of the mode:
+    // the two files of the same kind end up adjacent.
+    expect(rowPaths(container)).toEqual([
+      "src",
+      "src/Makefile",
+      "src/app.go",
+      "src/README.md",
+      "src/app.ts",
+    ]);
+  });
+
+  it("gives each file the glyph for its type, not a generic page", () => {
+    const { container } = renderTree();
+    const iconOf = (path: string) =>
+      container.querySelector(`[data-path="${path}"] svg`)?.getAttribute("class") ?? "";
+
+    // `text-sky-500` is the code tint and `text-blue-400` the Markdown one;
+    // asserting on the class is the only way to tell two 14 px glyphs apart
+    // from a test.
+    expect(iconOf("src/app.ts")).toContain("text-sky-500");
+    expect(iconOf("src/README.md")).toContain("text-blue-400");
+  });
+
+  it("selects one row on a plain click and still opens it", () => {
+    const { container, onOpen } = renderTree();
+    fireEvent.click(container.querySelector('[data-path="src/app.go"]')!);
+
+    expect(onOpen).toHaveBeenCalledWith("src/app.go", { preview: true });
+    expect(container.querySelector('[data-path="src/app.go"]')).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("adds a row with Ctrl-click and does not open it", () => {
+    // The distinction matters: picking rows to copy is not a request to read
+    // four files, and every Ctrl-click opening a preview tab would make a
+    // multi-row copy impossible.
+    const { container, onOpen } = renderTree();
+    fireEvent.click(container.querySelector('[data-path="src/app.go"]')!, { ctrlKey: true });
+    fireEvent.click(container.querySelector('[data-path="src/README.md"]')!, { ctrlKey: true });
+
+    expect(onOpen).not.toHaveBeenCalled();
+    const selected = Array.from(container.querySelectorAll('[aria-selected="true"]')).map(
+      (row) => (row as HTMLElement).dataset.path,
+    );
+    expect(selected).toEqual(["src/app.go", "src/README.md"]);
+  });
+
+  it("takes a row back out with a second Ctrl-click", () => {
+    const { container } = renderTree();
+    const row = container.querySelector('[data-path="src/app.go"]')!;
+    fireEvent.click(row, { ctrlKey: true });
+    fireEvent.click(row, { ctrlKey: true });
+    expect(row).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("selects the range from the last clicked row on Shift-click", () => {
+    const { container, onOpen } = renderTree();
+    // Plain click first: it sets the anchor *and* opens the file.
+    fireEvent.click(container.querySelector('[data-path="src/app.go"]')!);
+    onOpen.mockClear();
+
+    fireEvent.click(container.querySelector('[data-path="src/README.md"]')!, { shiftKey: true });
+
+    expect(onOpen).not.toHaveBeenCalled();
+    const selected = Array.from(container.querySelectorAll('[aria-selected="true"]')).map(
+      (row) => (row as HTMLElement).dataset.path,
+    );
+    // Name order between the two ends, inclusive: app.go, app.ts, Makefile,
+    // README.md — the folder row `src` is outside the range.
+    expect(selected).toEqual([
+      "src/app.go",
+      "src/app.ts",
+      "src/Makefile",
+      "src/README.md",
+    ]);
+  });
+
+  it("offers a batch copy on a row that is part of a multi-row selection", async () => {
+    const onCopyPaths = vi.fn();
+    const actions: FileTreeActions = {
+      onOpen: vi.fn(),
+      onCopyPath: vi.fn(),
+      onCopyRelativePath: vi.fn(),
+      onShowInFolder: vi.fn(),
+      onCopyPaths,
+    };
+    const { container } = renderTree({ actions });
+
+    fireEvent.click(container.querySelector('[data-path="src/app.ts"]')!, { ctrlKey: true });
+    fireEvent.click(container.querySelector('[data-path="src/README.md"]')!, { ctrlKey: true });
+    fireEvent.contextMenu(container.querySelector('[data-path="src/app.ts"]')!, {
+      clientX: 40,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(await screen.findByText(`${strings.copySelectedPaths} (2)`));
+
+    // Display order, not click order: the reader checks the result against the
+    // tree, and `README.md` was clicked second but sits last.
+    expect(onCopyPaths).toHaveBeenCalledWith(["src/app.ts", "src/README.md"]);
+  });
+
+  it("keeps the single-row menu when only one row is picked", async () => {
+    const actions: FileTreeActions = {
+      onOpen: vi.fn(),
+      onCopyPath: vi.fn(),
+      onCopyRelativePath: vi.fn(),
+      onShowInFolder: vi.fn(),
+      onCopyPaths: vi.fn(),
+    };
+    const { container } = renderTree({ actions });
+
+    fireEvent.contextMenu(container.querySelector('[data-path="src/app.ts"]')!, {
+      clientX: 40,
+      clientY: 20,
+      button: 2,
+    });
+    // Nothing has been picked in the tree itself, so the batch command must not
+    // appear — a menu item for "1 selected" would only be a longer way to say
+    // "Copy path".
+    expect(await screen.findByText(strings.copyPath)).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(strings.copySelectedPaths))).not.toBeInTheDocument();
   });
 });

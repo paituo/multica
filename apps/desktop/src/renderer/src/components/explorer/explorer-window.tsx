@@ -698,6 +698,30 @@ function ExplorerBody({
     }
   }, []);
 
+  /**
+   * Copy several rows, one absolute path per line.
+   *
+   * Resolved per path rather than by string-joining a repo root: the main
+   * process is what refuses a path that escapes the task directory, and a batch
+   * that skipped that check would be a way around it. `Promise.all` rather than
+   * a loop because each resolution is an IPC round trip — sequential, a
+   * five-hundred-row selection would take a visible second. Order is preserved
+   * by `Promise.all`, and a path that fails to resolve is dropped rather than
+   * emitting a blank line.
+   */
+  const copyPathsFor = useCallback(
+    async (repoId: string, paths: string[]) => {
+      if (paths.length === 0) return;
+      const resolved = await Promise.all(
+        paths.map((path) => window.desktopAPI.explorer.absolutePath(target, path, { repoId })),
+      );
+      const lines = resolved.flatMap((result) => (result.ok ? [result.absolutePath] : []));
+      if (lines.length === 0) return;
+      await writeClipboard(lines.join("\n"));
+    },
+    [target],
+  );
+
   const showInFolderFor = useCallback(
     async (repoId: string, path: string) => {
       await window.desktopAPI.explorer.showInFolder(target, path, { repoId });
@@ -863,6 +887,7 @@ function ExplorerBody({
                             onCopyPath: (repoId, path) => void copyPathFor(repoId, path),
                             onCopyRelativePath: (path) => void copyRelativePathFor(path),
                             onShowInFolder: (repoId, path) => void showInFolderFor(repoId, path),
+                            onCopyPaths: (repoId, paths) => void copyPathsFor(repoId, paths),
                           }}
                           onOpen={openFile}
                           strings={strings}
