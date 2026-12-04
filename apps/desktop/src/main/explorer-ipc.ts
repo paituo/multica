@@ -409,10 +409,16 @@ async function resolveBaseline(
 }
 
 async function collectWorktreeChanges(root: string): Promise<ExplorerChangeSet> {
-  const [statusOut, numstatOut, head] = await Promise.all([
+  // Read first, because whether `HEAD` exists decides whether a numstat diff is
+  // even a meaningful question: an unborn branch has no tree to compare against,
+  // and treating that `git diff` failure as "no changes" would be right by
+  // accident. Every *other* failure is a real one and must not be swallowed —
+  // an index lock or a corrupt object used to render as a clean working tree,
+  // which is the opposite of the truth.
+  const head = await headCommit(root);
+  const [statusOut, numstatOut] = await Promise.all([
     git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-    git(root, ["diff", "--numstat", "-z", "HEAD"]).catch(() => ""),
-    headCommit(root),
+    head ? git(root, ["diff", "--numstat", "-z", "HEAD"]) : Promise.resolve(""),
   ]);
 
   const statuses = parsePorcelain(statusOut);
@@ -443,9 +449,13 @@ async function collectBranchChanges(root: string, branch: string): Promise<Explo
   if (!base) return { entries: [], truncated: false, base: null, baseStrategy: "none" };
 
   const range = `${base}..${branch}`;
+  // No `.catch(() => "")` here: a diff that fails against a commit we just
+  // resolved means the repository is in a state the reader has to be told about
+  // (dubious ownership, a missing object, a locked index). Emptying the list
+  // instead made "this branch changed nothing" out of "git refused to answer".
   const [nameStatusOut, numstatOut] = await Promise.all([
-    git(root, ["diff", "--name-status", "-z", range]).catch(() => ""),
-    git(root, ["diff", "--numstat", "-z", range]).catch(() => ""),
+    git(root, ["diff", "--name-status", "-z", range]),
+    git(root, ["diff", "--numstat", "-z", range]),
   ]);
 
   const totals = parseNumstat(numstatOut);
@@ -1357,6 +1367,13 @@ export function setupExplorerIpc(): void {
         options && typeof options === "object" && typeof (options as { base?: unknown }).base === "string"
           ? (options as { base: string }).base
           : null;
+      // Which pair of documents the row that was clicked stands for. See
+      // `ExplorerDiffSide`: the "Staged Changes" group is HEAD↔index, the
+      // "Changes" group is HEAD↔disk.
+      const requestedSide =
+        options && typeof options === "object" && (options as { side?: unknown }).side === "index"
+          ? "index"
+          : "worktree";
 
       try {
         const isProject = target === "project";
@@ -1370,6 +1387,10 @@ export function setupExplorerIpc(): void {
         if (isProject) {
           if (!roots.branch) return ok(emptyPair(path));
           modified = await readBlobSide(resolved.root, roots.branch, path);
+        } else if (requestedSide === "index") {
+          // An empty revision produces the `:<path>` spec, which is git's name
+          // for "stage 0 of the index" — the staged content, no write involved.
+          modified = await readBlobSide(resolved.root, "", path);
         } else {
           modified = await readDiskSide(inside);
         }

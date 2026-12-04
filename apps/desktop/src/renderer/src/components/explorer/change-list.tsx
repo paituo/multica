@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Folder } from "@multica/ui/icons";
 import type {
   ExplorerChangeSet,
+  ExplorerDiffSide,
   ExplorerFileEntry,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
@@ -106,7 +107,7 @@ export function buildChangeTree(entries: readonly ExplorerFileEntry[]): ChangeTr
 
 // --- staged / unstaged split ----------------------------------------------
 
-export type ChangeGroupId = "staged" | "unstaged";
+export type ChangeGroupId = "staged" | "unstaged" | "conflicted";
 
 export type ChangeGroup = { id: ChangeGroupId; entries: ExplorerFileEntry[] };
 
@@ -121,26 +122,54 @@ function inWorktree(column: string | null | undefined): boolean {
 }
 
 /**
- * Splits the change set into VS Code's two groups.
+ * Porcelain's seven conflicted pairs: `DD AU UD UA DU AA UU`.
  *
- * A file edited on both sides of the index (`MM`) deliberately lands in both:
- * that is exactly what the reader sees in VS Code, and collapsing it into one
- * group would hide either the staged or the unstaged half of the work.
+ * They are checked before the two-column split because a conflict is not "a
+ * change on some side of the index" — its two sides are unmerged stages 1/2/3,
+ * and listing it as staged-or-unstaged alongside ordinary edits is how a
+ * conflicted file gets committed by accident. VS Code gives them their own
+ * "Merge Changes" section; so does this list.
+ */
+const CONFLICT_PAIRS = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+
+export function isConflicted(entry: ExplorerFileEntry): boolean {
+  const pair = `${entry.indexStatus ?? " "}${entry.worktreeStatus ?? " "}`;
+  return CONFLICT_PAIRS.has(pair);
+}
+
+/**
+ * Splits the change set into VS Code's groups.
+ *
+ * A file edited on both sides of the index (`MM`) deliberately lands in both
+ * staged and unstaged: that is exactly what the reader sees in VS Code, and
+ * collapsing it into one group would hide either half of the work. Each half
+ * carries its own diff (`side` on `onOpenDiff`) — see `ExplorerDiffSide`.
  *
  * Entries without porcelain columns (a branch diff, a commit's file list) have
  * no index to be staged in, so they all fall into the single "Changes" group.
  */
 export function splitChangeGroups(entries: readonly ExplorerFileEntry[]): ChangeGroup[] {
+  const conflicted: ExplorerFileEntry[] = [];
   const staged: ExplorerFileEntry[] = [];
   const unstaged: ExplorerFileEntry[] = [];
   for (const entry of entries) {
+    if (isConflicted(entry)) {
+      conflicted.push(entry);
+      continue;
+    }
     if (inIndex(entry.indexStatus)) staged.push(entry);
     if (inWorktree(entry.worktreeStatus)) unstaged.push(entry);
   }
   const groups: ChangeGroup[] = [];
+  if (conflicted.length > 0) groups.push({ id: "conflicted", entries: conflicted });
   if (staged.length > 0) groups.push({ id: "staged", entries: staged });
   if (unstaged.length > 0) groups.push({ id: "unstaged", entries: unstaged });
   return groups;
+}
+
+/** Which two documents a group's rows show. Conflicts compare against HEAD. */
+export function diffSideFor(group: ChangeGroupId): ExplorerDiffSide {
+  return group === "staged" ? "index" : "worktree";
 }
 
 // --- rows -----------------------------------------------------------------
@@ -380,7 +409,11 @@ export function ChangeList({
    * filter and opened the section; finding the row is all that is left.
    */
   reveal?: { path: string; seq: number } | null;
-  onOpenDiff: (entry: ExplorerFileEntry, base: string | null) => void;
+  /**
+   * `side` tells the window which pair of documents the row stands for: the
+   * staged group opens HEAD↔index, everything else HEAD↔disk.
+   */
+  onOpenDiff: (entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide) => void;
   strings: ExplorerStrings;
 }) {
   const [state, setState] = useState<ListState>({ status: "loading" });
@@ -397,7 +430,14 @@ export function ChangeList({
       if (!result.ok) {
         setState({
           status: "error",
-          message: result.reason === "no-git" ? strings.noGit : strings.loadFailed,
+          // P-06: a git failure used to degrade to an empty list, which reads as
+          // "this repository has no changes" — the opposite of what happened.
+          // The reason git gave is the only actionable thing here, so it is
+          // shown (first line only: stderr is multi-line and this is a sidebar).
+          message:
+            result.reason === "no-git"
+              ? strings.noGit
+              : (result.message?.split("\n")[0]?.trim() || strings.loadFailed),
         });
         return;
       }
@@ -509,7 +549,6 @@ export function ChangeList({
     </div>
   );
 }
-
 /**
  * One collapsible group of the change list — VS Code's "Staged Changes" and
  * "Changes".
@@ -530,7 +569,7 @@ function ChangeGroupSection({
   view: "list" | "tree";
   base: string | null;
   selectedPath: string | null;
-  onOpenDiff: (entry: ExplorerFileEntry, base: string | null) => void;
+  onOpenDiff: (entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide) => void;
   strings: ExplorerStrings;
 }) {
   const [open, setOpen] = useState(true);
@@ -538,6 +577,7 @@ function ChangeGroupSection({
   // a refresh does not collapse what the user just opened.
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const tree = useMemo(() => buildChangeTree(group.entries), [group.entries]);
+  const side = diffSideFor(group.id);
 
   const toggle = (path: string) => {
     setCollapsed((previous) => {
@@ -562,7 +602,11 @@ function ChangeGroupSection({
           <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
         )}
         <span className="min-w-0 flex-1 truncate">
-          {group.id === "staged" ? strings.stagedChanges : strings.changes}
+          {group.id === "staged"
+            ? strings.stagedChanges
+            : group.id === "conflicted"
+              ? strings.mergeChanges
+              : strings.changes}
         </span>
         <span className="shrink-0 tabular-nums normal-case tracking-normal text-muted-foreground/70">
           {group.entries.length}
@@ -578,7 +622,7 @@ function ChangeGroupSection({
               showDirectory
               selected={selectedPath === entry.path}
               strings={strings}
-              onOpen={() => onOpenDiff(entry, base)}
+              onOpen={() => onOpenDiff(entry, base, side)}
             />
           ))
         ) : (
@@ -588,7 +632,7 @@ function ChangeGroupSection({
             collapsed={collapsed}
             selectedPath={selectedPath}
             onToggle={toggle}
-            onOpenDiff={(entry) => onOpenDiff(entry, base)}
+            onOpenDiff={(entry) => onOpenDiff(entry, base, side)}
             strings={strings}
           />
         ))}

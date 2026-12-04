@@ -36,6 +36,7 @@ import {
 import { MulticaIcon } from "@multica/ui/components/common/multica-icon";
 import type {
   ExplorerCommit,
+  ExplorerDiffSide,
   ExplorerFileEntry,
   ExplorerFilePair,
   ExplorerRepoEntry,
@@ -61,6 +62,7 @@ import { SidebarResizer } from "./sidebar-resizer";
 import { useExplorerStrings, type ExplorerStrings } from "./strings";
 import { computeTabLabels } from "./tab-labels";
 import { locateInRepos } from "./repository-locate";
+import { diffTabKey, encodeDiffTarget, parseDiffTarget } from "./diff-target";
 import { FileTimeline } from "./timeline";
 import { IssueWindow } from "../issue-window";
 import { TRAFFIC_LIGHT_CLEARANCE } from "../window-toolbar";
@@ -417,17 +419,25 @@ function ExplorerBody({
     [openTab, repos],
   );
 
+  /**
+   * A working-tree or staged diff.
+   *
+   * `side` is part of both the tab key and the packed path: a file that is
+   * staged and then edited again has two different diffs (HEAD↔index and
+   * HEAD↔disk), and keying them on the path alone made the second click focus
+   * the first tab — the staged half was unreachable.
+   */
   const openDiff = useCallback(
-    (repoId: string, entry: ExplorerFileEntry, base: string | null) => {
+    (repoId: string, entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide = "worktree") => {
       openTab({
-        id: explorerTabId("diff", entry.path, repoId),
+        id: explorerTabId("diff", diffTabKey(entry.path, side), repoId),
         kind: "diff",
-        title: entry.path,
-        path: base ? `${entry.path}\u0000${base}` : entry.path,
+        title: side === "index" ? `${entry.path}${strings.stagedDiffSuffix}` : entry.path,
+        path: encodeDiffTarget(entry.path, base, side),
         repoId,
       });
     },
-    [openTab],
+    [openTab, strings.stagedDiffSuffix],
   );
 
   /**
@@ -941,11 +951,9 @@ function DiffPane({
   visible: boolean;
   strings: ExplorerStrings;
 }) {
-  // `path` may carry the base commit after a NUL, so a branch diff stays pinned
-  // to the base that was current when the tab was opened.
-  const separator = path.indexOf("\u0000");
-  const filePath = separator >= 0 ? path.slice(0, separator) : path;
-  const base = separator >= 0 ? path.slice(separator + 1) : null;
+  // `path` packs the file, the base commit and the index side (see
+  // `diff-target.ts`), so a staged diff stays pinned to what was staged.
+  const { filePath, base, side } = parseDiffTarget(path);
 
   const [state, setState] = useState<
     { status: "loading" } | { status: "ready"; pair: ExplorerFilePair } | { status: "error" }
@@ -959,18 +967,20 @@ function DiffPane({
     setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
     // Two documents, not a patch: the diff editor needs the full text of both
     // sides to collapse unchanged regions and to search inside the diff.
-    void window.desktopAPI.explorer.filePair(target, filePath, { base, repoId }).then((result) => {
-      if (cancelled) return;
-      if (!result.ok) {
-        setState({ status: "error" });
-        return;
-      }
-      setState({ status: "ready", pair: result });
-    });
+    void window.desktopAPI.explorer
+      .filePair(target, filePath, { base, side, repoId })
+      .then((result) => {
+        if (cancelled) return;
+        if (!result.ok) {
+          setState({ status: "error" });
+          return;
+        }
+        setState({ status: "ready", pair: result });
+      });
     return () => {
       cancelled = true;
     };
-  }, [target, repoId, filePath, base, refreshToken]);
+  }, [target, repoId, filePath, base, side, refreshToken]);
 
   if (state.status === "loading") {
     return (

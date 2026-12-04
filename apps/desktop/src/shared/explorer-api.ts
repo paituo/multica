@@ -169,6 +169,17 @@ export type ExplorerFileBytes = {
 };
 
 /**
+ * Which two documents a working-tree diff compares.
+ *
+ * The source-control view shows two groups for the same file when it has edits
+ * on both sides of the index (porcelain `MM`), and they are not the same diff:
+ * `worktree` is HEAD↔disk, `index` is HEAD↔staged. Without this the "Staged
+ * Changes" row rendered the same patch as "Changes", so a staged file looked
+ * 100 % uncommitted and the staged half was unreachable.
+ */
+export type ExplorerDiffSide = "worktree" | "index";
+
+/**
  * Both documents of one changed file.
  *
  * A unified patch cannot express the two things a real diff editor needs: where
@@ -240,7 +251,7 @@ export type ExplorerApi = {
   filePair: (
     target: ExplorerTarget,
     path: string,
-    options?: { base?: string | null } & ExplorerRepoOptions,
+    options?: { base?: string | null; side?: ExplorerDiffSide } & ExplorerRepoOptions,
   ) => Promise<ExplorerResult<ExplorerFilePair>>;
   /** The same file at one commit against its direct parent. */
   filePairAt: (

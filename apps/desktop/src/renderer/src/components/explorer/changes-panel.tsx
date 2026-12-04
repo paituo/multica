@@ -10,6 +10,7 @@ import {
 } from "@multica/ui/icons";
 import type {
   ExplorerCommit,
+  ExplorerDiffSide,
   ExplorerFileEntry,
   ExplorerRepoEntry,
   ExplorerTarget,
@@ -58,7 +59,7 @@ export function ChangesPanel({
   selected: { repoId: string; path: string } | null;
   /** One-shot reveal request from the tab menu; see `FileReveal`. */
   reveal?: { repoId: string | null; path: string; seq: number } | null;
-  onOpenDiff: (repoId: string, entry: ExplorerFileEntry, base: string | null) => void;
+  onOpenDiff: (repoId: string, entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide) => void;
   onOpenCommitFile: (repoId: string, rev: ExplorerCommit, path: string) => void;
   strings: ExplorerStrings;
 }) {
@@ -227,7 +228,7 @@ export function ChangesPanel({
                         ? rowReveal
                         : null
                     }
-                    onOpenDiff={(entry, base) => onOpenDiff(repo.id, entry, base)}
+                    onOpenDiff={(entry, base, side) => onOpenDiff(repo.id, entry, base, side)}
                     strings={strings}
                   />
                 </div>
