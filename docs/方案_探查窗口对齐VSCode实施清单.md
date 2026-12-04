@@ -243,7 +243,7 @@
 | B16 | G-21 | `feat(explorer): F2 重命名符号与 Ctrl+. 代码操作` | typecheck 双端 + eslint + explorer vitest 356 例；`workspace-edit.test.ts` 28 例（含 `applyWorkspaceEditToDisk` 8 例） |
 | B17 | G-23 | `feat(explorer): 搜索替换——先出计划再写盘` | typecheck 双端 + eslint + explorer vitest 388 例；`search-replace.test.ts` 26 例、`search-panel.test.tsx` 新增 6 例 |
 | B18 | G-39 | `feat(explorer): 变更列表的勾选、暂存与提交` | typecheck 双端 + eslint + explorer vitest 399 例；`change-list.test.tsx` 11 例 |
-| B19 | G-22（打包侧） | `feat(desktop): 打包内置 ripgrep（依赖 + asarUnpack + asar 路径改写）` 与 `fix(scripts): 依赖目录检查在 CRLF 检出下解析为空` | `ripgrep.test.ts` 27 例（含 4 例新 `unpackedBinaryPath`，实跑内置 `rg 15.0.0`）；`check-dependency-catalog.test.mjs` 7 例（新增 1 例 CRLF）；`typecheck:node` + eslint exit 0；**未做完整 `--dir` 打包**（见下方取证说明） |
+| B19 | G-22（打包侧） | `feat(desktop): 打包内置 ripgrep（依赖 + asarUnpack + asar 路径改写）`、`fix(scripts): 依赖目录检查在 CRLF 检出下解析为空`，另 `fix(desktop): asarUnpack 与路径改写是配套修复，不是偏好` | `ripgrep.test.ts` 28 例（5 例 `unpackedBinaryPath`，含 1 例只改整段 `app.asar`；实跑内置 `rg 15.0.0`）；`check-dependency-catalog.test.mjs` 7 例；`typecheck:node` + eslint exit 0；**完整 `--dir` 打包已跑通并自证 44.9.3**（见下方取证说明） |
 
 > B6 里 G-08 ~ G-10 当时被列为"待办/待人工核对"（缺文案、误判 `Ctrl+G` 为 Monaco 自带），实际由 B8 补齐。
 
@@ -296,7 +296,7 @@ pnpm run typecheck:web
 | B16 | `df3037ee0` | G-21 |
 | B17 | `81cbbc631` | G-23 |
 | B18 | `9f17e4112` | G-39 |
-| B19 | `0d3e972b0`（打包）/ `3ebbb14df`（脚本） | G-22 打包侧；另含 `scripts/check-dependency-catalog.mjs` 的 CRLF 修复 |
+| B19 | `0d3e972b0`（打包）/ `3ebbb14df`（脚本）；第八轮改正 `7abdb7e46`（代码+配置）/ `b7d3f33f9`（台账+日志） | G-22 打包侧；另含 `scripts/check-dependency-catalog.mjs` 的 CRLF 修复 |
 
 ### P 组
 
