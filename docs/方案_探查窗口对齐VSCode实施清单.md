@@ -171,7 +171,7 @@
 
 > **G-22 落地方式与遗留**：二进制解析顺序为 `MULTICA_RG_PATH` → `@vscode/ripgrep` → PATH 上的 `rg`；都没有则回退内置扫描器，结果里 `engine: "node"`，面板底部直接写「未找到 ripgrep，已回退到内置扫描器」。**打包内置 `rg` 已随 B19 落地**（依赖 + `asarUnpack`），解析顺序不变，只是第二档在打包版里真的有东西可用。
 >
-> **G-22 打包侧的两个事实（B19 取证，② 已按真机打包更正）**：① `@vscode/ripgrep` 自 1.18 起是纯 JS 包装，二进制在**按平台的 optional 依赖**里（`@vscode/ripgrep-win32-x64` 等），`rgPath` 是该包 `require.resolve` 出来的真实路径——所以 `asarUnpack` 只写 `@vscode/ripgrep/**` 会让可执行文件留在归档内（现象是"装了 ripgrep 却从没用上"）；通配必须是 `**/node_modules/@vscode/ripgrep*/**`（真机打包已确认两个包都落进 `app.asar.unpacked`）。② 打包版给出的路径在 `app.asar` 里，`fs` 对它有回答，**而且 Electron 的 `child_process` 能直接执行归档内的二进制**——Electron 40 真机实测：归档内路径与解包副本都打出 `ripgrep 15.0.0`，中位耗时 67 vs 70 ms。所以 `unpackedBinaryPath` 是**偏好而非修复**：解包副本存在时优先用它，执行就不依赖 Electron 代为从归档里取文件；不存在则退回包给的路径，由 `--version` 探针裁决。
+> **G-22 打包侧的两个事实（B19 落地，2026-12-04 第八轮双版本复测定稿）**：① `@vscode/ripgrep` 自 1.18 起是纯 JS 包装，二进制在**按平台的 optional 依赖**里（`@vscode/ripgrep-win32-x64` 等），`rgPath` 是该包 `require.resolve` 出来的真实路径——所以 `asarUnpack` 只写 `@vscode/ripgrep/**` 会让可执行文件留在归档内；通配必须是 `**/node_modules/@vscode/ripgrep*/**`（真机打包已确认两个包都落进 `app.asar.unpacked`）。② 归档内路径与解包副本**必须区分**：`fs.existsSync()` 对 `app.asar\…\rg.exe` 返回 `true`（asar 层对 `fs` 透明），但 `child_process.spawn()` 执行同一路径报 `ENOENT`；把首段 `app.asar` 改写为 `app.asar.unpacked` 后 `status=0`、打出 `ripgrep 15.0.0`。同一份 asar 在 **Electron 44.9.3（本项目实装版本）与 40.2.1 上结果一致**，所以 `asarUnpack` + `unpackedBinaryPath` 是**配套的正确性修复，不是偏好**：缺任一半，Windows 打包版搜索会落到 PATH 或内置扫描器。**注**：上一轮"归档内可执行、67 vs 70 ms"的结论已作废——那两个探针没有留可复现脚本、也没有检查 `spawn` 的 `status`/`error`，"完全不解包的 asar 也能跑"很可能是探针自己先解了包。
 >
 > **G-22 实测发现（必须记住）**：`rg PATTERN` 在**没有路径参数且 stdin 不是 TTY** 时不去遍历工作目录，而是把 stdin 当输入读，于是永久挂起且零输出。`spawn` 默认给管道，第一版因此每次搜索都卡死。现在参数始终带 `-- .`，且 spawn 用 `stdio: ["ignore","pipe","pipe"]`，两道都堵上。这条只能靠活体测试发现，纯函数测试抓不到。
 >
@@ -272,7 +272,8 @@ pnpm run typecheck:web
 | 2026-12-04 | B13 落盘：G-36、G-37、G-38 完成；补 G-36「gitlens 而非 VS Code」「每行不合并」「失败不吞」三处说明；G 组只剩 G-21/G-23/G-29~G-32/G-39 五类需裁决项 |
 | 2026-12-04 | 提交号回填：新增「批次 → 提交号」表（B8 ~ B13），G-08 ~ G-20 逐行补齐哈希；下一步列表更新 |
 | 2026-12-04 | 裁决并落盘 B14 ~ B18：9 条写操作**全部放行**，按"先确认、可撤销"实现——G-21/G-23/G-29~G-32/G-39 完成；P-05/P-06 状态由「挂起」更正为「已完成（B7）」，原因记在 P 组正文；G-35 由「进行中」更正为「已完成（B7/B13）」。G 组 39 条至此全部落地 |
-| 2026-12-04 | B19：打包内置 `rg` 落地（依赖 + `asarUnpack` + `app.asar` 路径改写）；顺带修 `check-dependency-catalog.mjs` 在 CRLF 检出下把整份 `pnpm-workspace.yaml` 解析为空的老毛病（它当时报的是"允许清单该删"，与实际依赖毫无关系）。完整 `--dir` 打包已在本地跑通（改用缓存里的 Electron 40.2.1 绕开 158 MB 下载），产物里 `rg.exe` 存在且可执行——同时推翻了此前"归档内二进制无法执行"的判断，理由已改正 |
+| 2026-12-04 | B19：打包内置 `rg` 落地（依赖 + `asarUnpack` + `app.asar` 路径改写）；顺带修 `check-dependency-catalog.mjs` 在 CRLF 检出下把整份 `pnpm-workspace.yaml` 解析为空的老毛病（它当时报的是"允许清单该删"，与实际依赖毫无关系）。完整 `--dir` 打包已在本地跑通（改用缓存里的 Electron 40.2.1 绕开 158 MB 下载），产物里 `rg.exe` 存在且可执行 |
+| 2026-12-04 | 第八轮：**Electron 版本统一到 44.9.3**。出包改用 `--config.electronDist=<node_modules/electron/dist>`（pnpm 已装的同一份），不再借 40.2.1 缓存；产物 `resources/version`=44.9.3，`icudtl.dat`/`v8_context_snapshot.bin`/`snapshot_blob.bin`/`chrome_100_percent.pak` 与依赖目录同名文件 SHA256 逐一相同。同时**推翻上一轮"归档内可执行"的结论**：同一份 asar 在 44.9.3 与 40.2.1 上跑同一探针，`existsSync` 均为 true、`spawn` 均为 `ENOENT`，只有 `app.asar.unpacked` 副本能跑——`asarUnpack` + `unpackedBinaryPath` 由"偏好"改回"配套的正确性修复"，yml / `ripgrep.ts` / `ripgrep.test.ts` / G-22 四处理由同步改写 |
 
 ## 7. 进度看板（滚动更新）
 
@@ -329,7 +330,8 @@ pnpm run typecheck:web
 1. 人工核对 P 组与 L1 的观感项，回填"未通过"的条目。
 2. 人工核对写入类能力的活体表现（测试只覆盖逻辑，不覆盖浏览器与桌面外壳）：G-29 ~ G-32（新建/重命名/删除进回收站/拖拽）、G-21（`F2` 改名是否真的改动全仓库引用）、G-23（替换的预览行与写盘结果一致）、G-39（提交后图与变更列表同步刷新）。
 3. 收尾全量验证（typecheck 双端 + explorer/stores/main/lsp vitest + eslint），回填所有提交号。
-4. 发布侧：`@vscode/ripgrep` 已加为依赖并配 `asarUnpack`（B19），**本轮已在本机跑通完整 `--dir` 打包并按产物自证**（见下【实测】）。
-   **打包验证【实测】**：electron-builder 原件要从 GitHub 下 158 MB 的 `electron-v44.9.3-win32-x64.zip`，本机到 GitHub 与 npmmirror 的 TLS 均连不通（`unexpected eof` / `SEC_E_INVALID_TOKEN`），改用缓存里已有的 Electron 40.2.1 解包目录（`-c.electronDist=… -c.electronVersion=40.2.1`）出包：`dist-verify2/win-unpacked/resources/app.asar.unpacked/node_modules/@vscode/ripgrep-win32-x64/bin/rg.exe` **存在**（5.4 MB），直接执行打出 `ripgrep 15.0.0 (rev 3a612f88b8)` / `+pcre2`；解包目录共 14 个文件，含 `@vscode/ripgrep`（包装包）与 `@vscode/ripgrep-win32-x64`（含 `rg.exe`）两者，证明通配两个形状都覆盖到了。**唯一口径差异是 Electron 版本（40.2.1 而非 44.9.3）**。
-   **机制更正【实测】**：此前"`fs` 说有、`spawn` 执行不了"的说法在真机打包后被推翻——用真实 Electron 主进程做三个探针：① 从 `app.asar` 内 `require("@vscode/ripgrep")` 得到归档内 `rgPath`，`existsSync=true` 且**能执行**；② 把 `rg.exe` 打进一个**完全不解包**的 asar，同样能执行；③ 归档内执行与解包副本执行的中位耗时 67 vs 70 ms，没有可测差异。因此 `asarUnpack` + `unpackedBinaryPath` 的价值在"执行不依赖 Electron 代为从归档取文件"，不在"否则跑不起来"。
+4. 发布侧：`@vscode/ripgrep` 已加为依赖并配 `asarUnpack`（B19）；**Electron 版本已与依赖统一到 44.9.3 并按产物自证**（第八轮）。
+   **打包验证【实测】**：electron-builder 默认要下 158 MB 的 `electron-v44.9.3-win32-x64.zip`，本机到 GitHub 与 npmmirror 的 TLS 都不通。绕法是 `--config.electronDist=<apps/desktop/node_modules/electron/dist>`——pnpm 装的本来就是同一份 44.9.3，零网络。产物 `temp/dist-e44/win-unpacked`：`resources/version` = 44.9.3；`icudtl.dat`、`v8_context_snapshot.bin`、`snapshot_blob.bin`、`chrome_100_percent.pak` 与依赖目录同名文件 SHA256 **逐一相同**（`electron.exe` 被改写资源与签名并改名为 `Multica.exe`，不参与比较）；`app.asar.unpacked` 14 个文件，`rg.exe` 5,429,760 字节，执行打出 `ripgrep 15.0.0 (rev 3a612f88b8)` / `+pcre2`；asar 内 `out/main/index.js` 含 `unpackedBinaryPath` 与 6 处 `app.asar.unpacked`，entry `ripgrep-win32-x64/bin/rg.exe` 标记 `unpacked=true`。
+   **命令行坑**：`-c.directories.output=…` 在 PowerShell 下被拆成 `-c` + `.directories.output=…`，electron-builder 把后者当**配置文件路径**去读，报 `ENOENT …\.directories.output=…`；必须写 `--config.directories.output=…`。
+   **机制结论【实测，44.9.3 与 40.2.1 双版本一致】**：`fs.existsSync("…app.asar\…\rg.exe")` = true（asar 层对 `fs` 透明），但 `spawn` 同一路径 = `ENOENT`；把首段改写为 `app.asar.unpacked` 后 `status=0`。所以 `asarUnpack` 与 `unpackedBinaryPath` 是**配套的正确性修复**——上一轮"归档内可执行、67 vs 70 ms"已作废（探针没留脚本、没校验 `spawn` 结果），详见 `日志_2026-12-04.md` 第八轮。
    **跨架构残留**：optional 依赖只装宿主平台的，所以 arm64 Mac 上出的 x64 包不会带 x64 `rg`（解析时包装包直接抛错 → 落到 PATH 或内置扫描器）。要覆盖需在 `pnpm.supportedArchitectures` 里显式列 `cpu/os`，那会让安装体积翻数倍——本轮不做，作为已知边界记在这里。
