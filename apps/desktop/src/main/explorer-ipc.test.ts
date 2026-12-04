@@ -34,6 +34,7 @@ vi.mock("electron", () => ({
 
 const {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_BLAME_CHANNEL,
   EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
@@ -147,6 +148,7 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_FILE_PAIR_CHANNEL,
         EXPLORER_FILE_PAIR_AT_CHANNEL,
         EXPLORER_FILE_HISTORY_CHANNEL,
+        EXPLORER_BLAME_CHANNEL,
         EXPLORER_GIT_LOG_CHANNEL,
         EXPLORER_BRANCH_STATE_CHANNEL,
         EXPLORER_COMMIT_FILES_CHANNEL,
@@ -607,6 +609,57 @@ describe("explorer:file-history", () => {
     expect(
       await call(EXPLORER_FILE_HISTORY_CHANNEL, "worktree", "../../../etc/hosts"),
     ).toEqual({ ok: false, reason: "outside-root" });
+  });
+});
+
+describe("explorer:blame", () => {
+  type Blame = {
+    ok: true;
+    truncated: boolean;
+    lines: { line: number; author: string; hash: string; date: string; summary: string }[];
+  };
+
+  it("attributes every line, one record per line number", async () => {
+    // Run against the real temporary repository: blame is a git format, and a
+    // mocked stdout would only prove the parser agrees with my own fixture.
+    // `baseline.txt` is committed and untouched, so every line has a real
+    // commit behind it — see the next case for the modified-file shape.
+    const result = await call<Blame>(EXPLORER_BLAME_CHANNEL, "worktree", "baseline.txt");
+    expect(result.lines.length).toBeGreaterThan(0);
+    expect(result.lines.map((entry) => entry.line)).toEqual(
+      result.lines.map((_, index) => index + 1),
+    );
+    expect(result.lines.every((entry) => entry.author.length > 0)).toBe(true);
+    expect(result.lines.every((entry) => /^[0-9a-f]{40}$/.test(entry.hash))).toBe(true);
+    expect(result.lines.every((entry) => !Number.isNaN(Date.parse(entry.date)))).toBe(true);
+    // Every attributed commit must be one that touched the file. Cross-checked
+    // against `git log --follow` — two independent commands agreeing is the
+    // only evidence available that the parser read the right field.
+    const history = await call<{ ok: true; revisions: { hash: string }[] }>(
+      EXPLORER_FILE_HISTORY_CHANNEL,
+      "worktree",
+      "baseline.txt",
+    );
+    const known = new Set(history.revisions.map((revision) => revision.hash));
+    expect(result.lines.every((entry) => known.has(entry.hash))).toBe(true);
+  });
+
+  it("still answers for a file with uncommitted edits", async () => {
+    // `src/app.ts` is dirty in this fixture — that is what the change-set tests
+    // read. git attributes such a line to the working copy rather than to a
+    // commit, so its hash is not in the file's history; the annotation still
+    // has to come back, or the inline blame would vanish exactly when the
+    // reader is editing.
+    const result = await call<Blame>(EXPLORER_BLAME_CHANNEL, "worktree", "src/app.ts");
+    expect(result.ok).toBe(true);
+    expect(result.lines.length).toBeGreaterThan(0);
+  });
+
+  it("refuses a path outside the root", async () => {
+    expect(await call(EXPLORER_BLAME_CHANNEL, "worktree", "../../../etc/hosts")).toEqual({
+      ok: false,
+      reason: "outside-root",
+    });
   });
 });
 

@@ -6,6 +6,7 @@ import type {
   ExplorerRepoEntry,
 } from "../../../../shared/explorer-api";
 import { ChangesPanel } from "./changes-panel";
+import { commitDate, commitTotals } from "./commit-list";
 import { FileTree, type FileTreeActions } from "./file-tree";
 import { EXPLORER_STRINGS } from "./strings";
 
@@ -126,6 +127,30 @@ describe("ChangesPanel", () => {
     renderChangesPanel();
     const row = await screen.findByTitle(/notes\/new\.md/);
     expect(within(row).getByText("U")).toBeInTheDocument();
+  });
+
+  it("gives a conflicted file its own group, marked ! instead of a status letter", async () => {
+    // `UU`'s first letter is `U`, i.e. "untracked, new, green" — the reading
+    // that lets a half-merged file be committed. The conflict group and the `!`
+    // are what stop it.
+    const clash = entry("src/clash.ts", "U", "U");
+    gitStatus.mockResolvedValue({
+      ok: true,
+      entries: [staged, clash],
+      truncated: false,
+      base: "abc1234",
+      baseStrategy: "head",
+    });
+    renderChangesPanel();
+
+    const merge = await screen.findByRole("button", { name: new RegExp(strings.mergeChanges, "i") });
+    expect(merge).toHaveTextContent("1");
+
+    const row = screen.getByTitle(/src\/clash\.ts/);
+    expect(within(row).getByText("!")).toBeInTheDocument();
+    // It is not listed as ordinary work as well: one row, one group.
+    expect(screen.getAllByTitle(/src\/clash\.ts/)).toHaveLength(1);
+    expect(screen.getByRole("button", { name: /staged changes/i })).toHaveTextContent("1");
   });
 
   it("opens the diff of the row that was clicked, with the base and the side it was listed against", async () => {
@@ -269,6 +294,50 @@ describe("ChangesPanel commit sections", () => {
     // satisfied by the change list above it.
     expect(await screen.findByTitle("src/in-commit.ts")).toBeInTheDocument();
     expect(commitFiles).toHaveBeenCalledWith("worktree", "aaa1111", { repoId: "root" });
+  });
+
+  it("shows a commit's author, date, parents and totals above its files", async () => {
+    // The collapsed row has room for the subject and a relative time only; the
+    // five facts a reader opens a commit for have nowhere else to live.
+    branchState.mockResolvedValue(branchStateOf({ ahead: 1, unpushed: [unpushedCommit] }));
+    commitFiles.mockResolvedValue({
+      ok: true,
+      files: [entry("src/a.ts", "M", " "), entry("src/b.ts", "M", " ")],
+    });
+    renderChangesPanel();
+
+    fireEvent.click(await screen.findByTitle(/aaa1111/));
+    const details = await screen.findAllByText("src/a.ts");
+    expect(details.length).toBeGreaterThan(0);
+
+    const block = document.querySelector('[data-commit-details="aaa1111"]');
+    expect(block).not.toBeNull();
+    // Author, the abbreviated parents, the file count, and the summed ±.
+    // Each `entry()` above is +3 −1, so two files are +6 −2.
+    expect(block).toHaveTextContent("Ada");
+    expect(block).toHaveTextContent("0000000");
+    expect(block).toHaveTextContent("2");
+    expect(block).toHaveTextContent("+6");
+    expect(block).toHaveTextContent("−2");
+    // The absolute date, not the relative one the row already shows.
+    expect(block).toHaveTextContent("2026");
+  });
+
+  it("sums a commit's totals without inventing zeros for binary files", () => {
+    // A binary or mode-only change has `null` line counts; counting them as 0
+    // would be a number the repository never claimed.
+    expect(
+      commitTotals([
+        { path: "a.png", additions: null, deletions: null, status: "M" },
+        { path: "b.ts", additions: 4, deletions: 2, status: "M" },
+      ]),
+    ).toEqual({ files: 2, additions: 4, deletions: 2 });
+    expect(commitTotals([])).toEqual({ files: 0, additions: 0, deletions: 0 });
+  });
+
+  it("leaves an unparseable date empty rather than printing Invalid Date", () => {
+    expect(commitDate("not-a-date", "en")).toBe("");
+    expect(commitDate("2026-12-01T10:00:00Z", "en")).toContain("2026");
   });
 
   it("collapses one section without touching the other", async () => {

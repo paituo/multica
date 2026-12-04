@@ -3,7 +3,7 @@ import type { ExplorerFileEntry } from "../../../../shared/explorer-api";
 import { buildChangeTree, shortenDirectory, splitChangeGroups } from "./change-list";
 import { buildFileTree, filterFilePaths, parentDirectories } from "./file-tree";
 import { relativeTime } from "./relative-time";
-import { statusBadgeClass, statusLetter } from "./status-badge";
+import { statusBadgeClass, statusColorClass, statusLetter, isConflictStatus } from "./status-badge";
 
 describe("buildFileTree", () => {
   it("nests by directory and puts directories first", () => {
@@ -140,6 +140,34 @@ describe("splitChangeGroups", () => {
     ]);
     expect(splitChangeGroups([])).toEqual([]);
   });
+
+  it("gives unmerged files their own group, above staged and unstaged", () => {
+    // Their two sides are unmerged stages 1/2/3, not "a change on some side of
+    // the index", so they belong in neither of the other two groups.
+    const groups = splitChangeGroups([
+      porcelain("staged.ts", "M", " "),
+      porcelain("clash.ts", "U", "U"),
+      porcelain("worktree.ts", " ", "M"),
+    ]);
+    expect(groups.map((group) => group.id)).toEqual(["conflicted", "staged", "unstaged"]);
+    expect(groups[0].entries.map((entry) => entry.path)).toEqual(["clash.ts"]);
+  });
+
+  it("does not list a conflict twice, once per column", () => {
+    // `UU` has letters in both columns; a naive split would put the file under
+    // Staged *and* Changes as well, where a reader would treat it as ordinary
+    // work and commit it mid-merge.
+    const groups = splitChangeGroups([porcelain("clash.ts", "U", "U")]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].id).toBe("conflicted");
+  });
+
+  it("treats every unmerged pair as a conflict", () => {
+    for (const pair of ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]) {
+      const groups = splitChangeGroups([porcelain("f.ts", pair[0], pair[1])]);
+      expect(groups.map((group) => group.id)).toEqual(["conflicted"]);
+    }
+  });
 });
 
 describe("shortenDirectory", () => {
@@ -184,6 +212,34 @@ describe("status letters", () => {
 
   it("gives both new-file shapes the same colour", () => {
     expect(statusBadgeClass("A")).toBe(statusBadgeClass("??", true));
+  });
+
+  it("marks an unmerged file with ! rather than its first letter", () => {
+    // `UU`'s first letter is a `U`, which every surface renders as "new" in
+    // green — the exact misreading that makes a conflicted file committable.
+    expect(statusLetter("U", false, true)).toBe("!");
+    // …and it wins over `untracked`, which `U` also happens to spell.
+    expect(statusLetter("U", true, true)).toBe("!");
+  });
+
+  it("colours a conflict red, not green", () => {
+    expect(statusColorClass("U", false, true)).toContain("red");
+    expect(statusBadgeClass("U", false, true)).toContain("red");
+    // The ordinary `U` stays green, so the two rows cannot be confused.
+    expect(statusBadgeClass("U", false, false)).toContain("emerald");
+  });
+
+  it("recognises all seven conflicted pairs and nothing else", () => {
+    for (const pair of ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]) {
+      expect(isConflictStatus(pair[0], pair[1])).toBe(true);
+    }
+    // Ordinary edits on both sides, a plain stage, an untracked file.
+    expect(isConflictStatus("M", "M")).toBe(false);
+    expect(isConflictStatus("M", " ")).toBe(false);
+    expect(isConflictStatus("?", "?")).toBe(false);
+    // A missing column is a blank, not a wildcard.
+    expect(isConflictStatus(null, null)).toBe(false);
+    expect(isConflictStatus("U", null)).toBe(false);
   });
 });
 

@@ -32,6 +32,7 @@ import {
 } from "../shared/lsp-api";
 import {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_BLAME_CHANNEL,
   EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
@@ -52,6 +53,7 @@ import {
   EXPLORER_SEARCH_PROGRESS_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerApi,
+  type ExplorerBlame,
   type ExplorerBranchState,
   type ExplorerCommit,
   type ExplorerExternalFile,
@@ -510,6 +512,12 @@ const desktopAPI = {
       options?: ExplorerRepoOptions,
     ): Promise<ExplorerResult<{ files: ExplorerFileEntry[] }>> =>
       ipcRenderer.invoke(EXPLORER_COMMIT_FILES_CHANNEL, target, rev, options),
+    blame: (
+      target: ExplorerTarget,
+      path: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<ExplorerBlame>> =>
+      ipcRenderer.invoke(EXPLORER_BLAME_CHANNEL, target, path, options),
     repos: (target: ExplorerTarget): Promise<ExplorerResult<{ repos: ExplorerRepoEntry[] }>> =>
       ipcRenderer.invoke(EXPLORER_REPOS_CHANNEL, target),
     search: (

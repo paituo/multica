@@ -1,0 +1,17 @@
+/*
+ * The inline blame annotation injected by Monaco's `after` decoration.
+ *
+ * Muted and smaller than the code so a 200-line file does not read as one grey
+ * band, with a rule to its left — without that separator the annotation and the
+ * last token of the line run together at this size.
+ */
+.explorer-inline-blame {
+  margin-left: 1.5em;
+  padding-left: 0.5em;
+  border-left: 1px solid currentColor;
+  opacity: 0.55;
+  font-size: 0.92em;
+  font-style: italic;
+  white-space: pre;
+  user-select: none;
+}

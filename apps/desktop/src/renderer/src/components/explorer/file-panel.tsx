@@ -19,8 +19,7 @@ import {
   type FileSortMode,
 } from "./file-sort";
 import { FilterInput } from "./filter-input";
-import type { FileStatusDecoration } from "./status-badge";
-import type { ExplorerStrings } from "./strings";
+import { isConflictStatus, type FileStatusDecoration } from "./status-badge";import type { ExplorerStrings } from "./strings";
 
 /**
  * The Files view, one section per repository.
@@ -356,7 +355,14 @@ export function RepoFileSection({
         const next = new Map<string, FileStatusDecoration>();
         if (decorations.ok) {
           for (const entry of decorations.entries) {
-            next.set(entry.path, { status: entry.status, untracked: Boolean(entry.untracked) });
+            next.set(entry.path, {
+              status: entry.status,
+              untracked: Boolean(entry.untracked),
+              // The tree and the change list must agree on what a conflict
+              // looks like: `!` in one and `U` in the other is how a conflicted
+              // file gets mistaken for a new one.
+              conflicted: isConflictStatus(entry.indexStatus, entry.worktreeStatus),
+            });
           }
         }
         setDecorations(next);

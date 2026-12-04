@@ -95,6 +95,16 @@ type Stored = {
   renderWhitespace: WhitespaceMode;
   /** `editor.lineNumbers`. */
   lineNumbers: LineNumberMode;
+  /**
+   * GitLens-style inline blame: "author · when · summary" at the end of each
+   * line.
+   *
+   * Off by default, unlike the other view switches, because it is not free: the
+   * annotation costs one `git blame` per file opened, and it makes a line of
+   * code end somewhere other than the code. A reader who wants it turns it on
+   * once and it stays on for every tab.
+   */
+  blame: boolean;
 };
 
 const STORAGE_KEY = "multica_explorer_view_prefs";
@@ -111,6 +121,7 @@ const DEFAULTS: Stored = {
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   renderWhitespace: "selection",
   lineNumbers: "on",
+  blame: false,
 };
 
 export function clampFontSize(value: number): number {
@@ -157,6 +168,7 @@ export function readViewPrefs(): Stored {
         ? parsed.renderWhitespace
         : DEFAULTS.renderWhitespace,
       lineNumbers: isLineNumberMode(parsed.lineNumbers) ? parsed.lineNumbers : DEFAULTS.lineNumbers,
+      blame: typeof parsed.blame === "boolean" ? parsed.blame : DEFAULTS.blame,
     };
   } catch {
     return { ...DEFAULTS };
@@ -197,6 +209,8 @@ type ExplorerViewPrefsState = Stored & {
   setLineNumbers: (mode: LineNumberMode) => void;
   /** `on → relative → off → on`. */
   cycleLineNumbers: () => void;
+  setBlame: (value: boolean) => void;
+  toggleBlame: () => void;
 };
 
 const initial = readViewPrefs();
@@ -281,6 +295,12 @@ export const useExplorerViewPrefs = create<ExplorerViewPrefsState>((set, get) =>
     const next = order[(order.indexOf(get().lineNumbers) + 1) % order.length];
     get().setLineNumbers(next ?? "on");
   },
+  setBlame: (blame) => {
+    if (blame === get().blame) return;
+    set({ blame });
+    writeViewPrefs({ ...get(), blame });
+  },
+  toggleBlame: () => get().setBlame(!get().blame),
 }));
 
 /** Percentage shown in the toolbar; 12 px is the reference size. */

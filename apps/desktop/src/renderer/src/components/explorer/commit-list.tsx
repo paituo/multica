@@ -13,6 +13,51 @@ type FilesState =
   | { status: "ready"; files: ExplorerFileEntry[] }
   | { status: "error" };
 
+/**
+ * Totals for a commit's expanded header.
+ *
+ * Null line counts (a binary file, a mode-only change) are skipped rather than
+ * counted as zero: "−0" on a file whose diff git refused to measure would be a
+ * number the repository never claimed.
+ */
+export function commitTotals(files: readonly ExplorerFileEntry[]): {
+  files: number;
+  additions: number;
+  deletions: number;
+} {
+  let additions = 0;
+  let deletions = 0;
+  for (const file of files) {
+    additions += file.additions ?? 0;
+    deletions += file.deletions ?? 0;
+  }
+  return { files: files.length, additions, deletions };
+}
+
+/**
+ * An absolute timestamp in the app locale, for the commit details line.
+ *
+ * The row's subtitle already carries a relative time ("3 days ago"), which is
+ * what a reader wants at a glance; opening the commit is when they want the
+ * real one. The year is included because a repository's history spans years and
+ * "12/01" would be ambiguous, and the locale is the app's rather than the OS's,
+ * for the same reason `relativeTime` takes it.
+ *
+ * An unparseable date answers empty, like `relativeTime`, so a broken row reads
+ * as a missing field rather than as `Invalid Date`.
+ */
+export function commitDate(iso: string, locale?: string): string {
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return "";
+  return new Date(at).toLocaleString(locale, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 /** Badge colours by ref kind, mirroring VS Code's graph decorations. */
 function refClass(ref: string): string {
   if (ref.startsWith("origin/") || ref.startsWith("upstream/")) {
@@ -72,6 +117,10 @@ export function CommitList({
     };
   }, [target, repoId, expanded, refreshToken]);
 
+  // Totals only exist once the file list does; while loading they are zero, and
+  // the details line is not rendered at all in that state.
+  const totals = commitTotals(files.status === "ready" ? files.files : []);
+
   return (
     <div className={dense ? "" : "pb-1"}>
       {commits.map((commit) => {
@@ -112,6 +161,52 @@ export function CommitList({
 
             {isOpen && (
               <div className="border-l border-border/60 pl-3 ml-3">
+                {/*
+                 * The commit's own facts, which the collapsed row can only hint
+                 * at: it shows the subject and a relative author time, and it
+                 * has no room for the parents, the file count or the totals.
+                 * VS Code puts the same five fields above a commit's file list.
+                 */}
+                {files.status === "ready" && (
+                  <dl
+                    data-commit-details={commit.hash}
+                    className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-1 py-1 text-[11px] text-muted-foreground"
+                  >
+                    <div className="flex items-baseline gap-1">
+                      <dt>{strings.commitAuthor}</dt>
+                      <dd className="text-foreground/80">{commit.author}</dd>
+                    </div>
+                    <div className="flex items-baseline gap-1">
+                      <dt>{strings.commitDate}</dt>
+                      <dd
+                        className="text-foreground/80"
+                        title={commit.date}
+                      >
+                        {commitDate(commit.date, locale) || "—"}
+                      </dd>
+                    </div>
+                    <div className="flex items-baseline gap-1">
+                      <dt>{strings.commitParents}</dt>
+                      <dd className="font-mono text-foreground/80">
+                        {/* A root commit has no parent; "—" says so instead of
+                            an empty gap that looks like a load failure. */}
+                        {commit.parents.map((parent) => parent.slice(0, 7)).join(", ") || "—"}
+                      </dd>
+                    </div>
+                    <div className="flex items-baseline gap-1">
+                      <dt>{strings.commitChangedFiles}</dt>
+                      <dd className="tabular-nums text-foreground/80">
+                        {totals.files}
+                        <span className="ml-1 text-emerald-600 dark:text-emerald-400">
+                          +{totals.additions}
+                        </span>
+                        <span className="ml-1 text-red-600 dark:text-red-400">
+                          −{totals.deletions}
+                        </span>
+                      </dd>
+                    </div>
+                  </dl>
+                )}
                 {files.status === "loading" && (
                   <p className="px-2 py-1 text-[11px] text-muted-foreground">{strings.loading}</p>
                 )}

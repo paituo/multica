@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ChevronsUpDown, Code, Columns2, Eye, Hash, ListTree, Minus, Plus, Rows3, Space, WrapText } from "@multica/ui/icons";
+import { ChevronsUpDown, Code, Columns2, Eye, Hash, ListTree, Minus, Plus, Rows3, Space, UserRound, WrapText } from "@multica/ui/icons";
 import { fontSizePercent, useExplorerViewPrefs, type DiffLayout } from "@/stores/explorer-view-prefs";
 import type { ExplorerStrings } from "./strings";
 
@@ -18,6 +18,7 @@ export function CodeToolbar({
   previewToggle,
   outlineToggle,
   textViewToggles,
+  blameToggle,
 }: {
   strings: ExplorerStrings;
   /** Left-hand cluster, e.g. diff hunk navigation. */
@@ -39,6 +40,13 @@ export function CodeToolbar({
    * things is worse than one.
    */
   textViewToggles?: boolean;
+  /**
+   * Renders the inline-blame switch. File view only, and only for a document
+   * that has history to read — `available: false` means blame was asked for and
+   * git refused, which the tooltip says out loud instead of showing an "on"
+   * button that produces nothing.
+   */
+  blameToggle?: { on: boolean; available: boolean };
 }) {
   const fontSize = useExplorerViewPrefs((state) => state.codeFontSize);
   const zoomCode = useExplorerViewPrefs((state) => state.zoomCode);
@@ -54,6 +62,7 @@ export function CodeToolbar({
   const cycleRenderWhitespace = useExplorerViewPrefs((state) => state.cycleRenderWhitespace);
   const lineNumbers = useExplorerViewPrefs((state) => state.lineNumbers);
   const cycleLineNumbers = useExplorerViewPrefs((state) => state.cycleLineNumbers);
+  const toggleBlame = useExplorerViewPrefs((state) => state.toggleBlame);
 
   /**
    * The label is the current state, not the command: these are three-state
@@ -122,6 +131,16 @@ export function CodeToolbar({
             onClick={outlineToggle.onOpen}
           >
             <ListTree className="size-3" aria-hidden="true" />
+          </ToolbarButton>
+        )}
+        {blameToggle && (
+          <ToolbarButton
+            label={blameToggle.available ? strings.blame : strings.blameUnavailable}
+            onClick={toggleBlame}
+            pressed={blameToggle.on && blameToggle.available}
+            disabled={!blameToggle.available}
+          >
+            <UserRound className="size-3" aria-hidden="true" />
           </ToolbarButton>
         )}
         <ToolbarButton label={strings.wordWrap} onClick={toggleWordWrap} pressed={wordWrap}>

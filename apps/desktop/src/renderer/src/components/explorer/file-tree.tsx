@@ -450,7 +450,9 @@ function TreeRows({
         const isSelected =
           selection.size > 0 ? selection.has(node.path) : selectedPath === node.path;
         const decoration = node.dir ? undefined : decorations?.get(node.path);
-        const letter = decoration ? statusLetter(decoration.status, decoration.untracked) : null;
+        const letter = decoration
+          ? statusLetter(decoration.status, decoration.untracked, decoration.conflicted)
+          : null;
         /** This row is one of several picked rows: the menu may act on all of them. */
         const inMultiSelection = selection.size > 1 && selection.has(node.path);
         const row = (
@@ -519,7 +521,9 @@ function TreeRows({
               <span
                 className={[
                   "min-w-0 flex-1 truncate",
-                  letter ? statusColorClass(decoration?.status, decoration?.untracked) : "",
+                  letter
+                    ? statusColorClass(decoration?.status, decoration?.untracked, decoration?.conflicted)
+                    : "",
                 ].join(" ")}
               >
                 {node.name}
@@ -528,7 +532,7 @@ function TreeRows({
                 <span
                   className={[
                     "shrink-0 text-[10px] font-medium tabular-nums",
-                    statusColorClass(decoration?.status, decoration?.untracked),
+                    statusColorClass(decoration?.status, decoration?.untracked, decoration?.conflicted),
                   ].join(" ")}
                   aria-hidden="true"
                 >

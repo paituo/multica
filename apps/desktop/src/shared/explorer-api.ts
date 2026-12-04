@@ -28,6 +28,15 @@ export const EXPLORER_GIT_LOG_CHANNEL = "explorer:git-log";
  */
 export const EXPLORER_BRANCH_STATE_CHANNEL = "explorer:branch-state";
 export const EXPLORER_COMMIT_FILES_CHANNEL = "explorer:commit-files";
+/**
+ * Which commit last touched each line of one file (`git blame`).
+ *
+ * Read-only and per file, because that is how the inline annotation is shown:
+ * an editor asks for the document it just opened, not for a repository-wide
+ * index. Answering costs one git process, so the renderer only asks when the
+ * reader has switched the annotation on.
+ */
+export const EXPLORER_BLAME_CHANNEL = "explorer:blame";
 export const EXPLORER_REPOS_CHANNEL = "explorer:repos";
 export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
 /**
@@ -298,6 +307,18 @@ export type ExplorerApi = {
     options?: ExplorerRepoOptions,
   ) => Promise<ExplorerResult<{ files: ExplorerFileEntry[] }>>;
   /**
+   * Which commit last touched each line of one file.
+   *
+   * Separate from `fileHistory`, which answers "which commits touched this
+   * file" — blame answers "which commit is responsible for *this line*", and
+   * that is what the inline annotation shows.
+   */
+  blame: (
+    target: ExplorerTarget,
+    path: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<ExplorerBlame>>;
+  /**
    * Every repository the target directory holds: the directory itself when it
    * is one, otherwise the repositories found directly under it.
    */
@@ -390,6 +411,36 @@ export type ExplorerCommit = {
   date: string;
   refs: string[];
   parents: string[];
+};
+
+/**
+ * One line's last commit, as `git blame --line-porcelain` reports it.
+ *
+ * `date` is empty rather than invented when git did not report an author time —
+ * a boundary record still has a summary and an author, and dropping the whole
+ * line for a missing timestamp would leave a gap in the annotation.
+ */
+export type ExplorerBlameLine = {
+  /** 1-based, in the file as it is on disk now. */
+  line: number;
+  hash: string;
+  shortHash: string;
+  author: string;
+  /** Author date, ISO 8601; empty when git did not report one. */
+  date: string;
+  summary: string;
+};
+
+/**
+ * A file's blame, capped.
+ *
+ * `truncated` means the ceiling was hit, not that the file is short: the
+ * annotation then covers the first `BLAME_MAX_LINES` lines and the toolbar can
+ * say so instead of silently annotating half a file.
+ */
+export type ExplorerBlame = {
+  lines: ExplorerBlameLine[];
+  truncated: boolean;
 };
 
 /**

@@ -9,7 +9,12 @@ import {
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
 import { Markdown } from "@multica/ui/markdown";
-import type { ExplorerExternalOrigin, ExplorerTarget } from "../../../../shared/explorer-api";
+import { useLocale } from "@multica/views/i18n";
+import type {
+  ExplorerBlameLine,
+  ExplorerExternalOrigin,
+  ExplorerTarget,
+} from "../../../../shared/explorer-api";
 import type { LspFailureReason } from "../../../../shared/lsp-api";
 import { DEFAULT_CODE_FONT_SIZE, useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
 import { Breadcrumbs } from "./breadcrumbs";
@@ -26,8 +31,10 @@ import { useDocumentSymbols } from "./use-document-symbols";
 import { PreviewFindBar } from "./preview-find-bar";
 import { useHighlightMatches, usePreviewMatches } from "./preview-find";
 import { ReferencesPicker, type ReferenceItem } from "./references-picker";
+import { blameHover, formatBlameLine, linesWithin } from "./inline-blame";
 import "./preview-find.css";
 import "./definition-link.css";
+import "./inline-blame.css";
 import type { ExplorerStrings } from "./strings";
 import { useCtrlWheelZoom } from "./use-ctrl-wheel-zoom";
 import { useMonacoTheme } from "./use-monaco-theme";
@@ -161,6 +168,7 @@ export function FileViewer({
   const setPreview = useExplorerViewPrefs((pref) => pref.setMarkdownPreview);
   const renderWhitespace = useExplorerViewPrefs((pref) => pref.renderWhitespace);
   const lineNumbers = useExplorerViewPrefs((pref) => pref.lineNumbers);
+  const blameEnabled = useExplorerViewPrefs((pref) => pref.blame);
   /**
    * Bumped to open the breadcrumb symbol picker from outside the row: the
    * toolbar's outline button and `Ctrl+Shift+O`. VS Code has no persistent
@@ -387,6 +395,88 @@ export function FileViewer({
     setActiveModel(model);
     setCaretLine((editor.getPosition()?.lineNumber ?? 1) - 1);
   }, [text, language, path, monacoReady, absolutePath]);
+
+  // --- inline blame --------------------------------------------------------
+
+  /**
+   * One `git blame` per file, only while the annotation is switched on.
+   *
+   * Cached for the lifetime of the tab: the annotation is about history, which
+   * does not change when the window regains focus or the reader hits refresh.
+   * Switching the annotation off clears it, so turning it back on asks again —
+   * that is the reader saying "show me what is true now".
+   *
+   * `external` files (standard library, modules) are skipped: they are not in
+   * this repository, so there is no blame to read, and asking would produce a
+   * failure the toolbar would have to explain on every symbol jump.
+   */
+  const [blame, setBlame] = useState<
+    { status: "idle" } | { status: "ready"; lines: ExplorerBlameLine[]; truncated: boolean } | { status: "failed" }
+  >({ status: "idle" });
+
+  useEffect(() => {
+    if (!blameEnabled || external || !hasText) {
+      setBlame({ status: "idle" });
+      return;
+    }
+    let alive = true;
+    void window.desktopAPI.explorer.blame(target, path, { repoId }).then((result) => {
+      if (!alive) return;
+      setBlame(
+        result.ok
+          ? { status: "ready", lines: result.lines, truncated: result.truncated }
+          : { status: "failed" },
+      );
+    });
+    return () => {
+      alive = false;
+    };
+  }, [blameEnabled, external, hasText, target, path, repoId]);
+
+  /**
+   * Paint the annotations.
+   *
+   * One `after` decoration per line. Grouping consecutive lines by commit would
+   * halve the decoration count on an untouched file, but it would also annotate
+   * only the *last* line of each run — i.e. leave most lines looking like nobody
+   * wrote them, which is the opposite of what the reader switched on. Monaco
+   * handles thousands of inline decorations; the ceiling that matters is on the
+   * data (`BLAME_MAX_LINES`), not on the rendering.
+   */
+  const localeForBlame = useLocale();
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !monacoReady) return;
+    const model = editor.getModel();
+    if (!model) return;
+    const collection = editor.createDecorationsCollection([]);
+    if (blame.status !== "ready") {
+      return () => {
+        collection.clear();
+      };
+    }
+    const lines = linesWithin(blame.lines, model.getLineCount());
+    collection.set(
+      lines.map((line) => ({
+        range: new monaco.Range(line.line, 1, line.line, 1),
+        options: {
+          // `after` puts the text at the end of the line's own content, which is
+          // what makes it read as an annotation rather than as code.
+          after: {
+            content: `  ${formatBlameLine(line, localeForBlame)}`,
+            inlineClassName: "explorer-inline-blame",
+          },
+          hoverMessage: { value: blameHover(line, localeForBlame) },
+          // Never the reader's own text: a copy of the line must not carry the
+          // annotation into their clipboard.
+          stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+        },
+      })),
+    );
+    return () => {
+      collection.clear();
+    };
+  }, [blame, monacoReady, activeModel, localeForBlame]);
 
   // The caret is the breadcrumb's only input: it decides which enclosing
   // symbols are on the trail. Re-subscribed per model so a stale editor cannot
@@ -980,6 +1070,13 @@ export function FileViewer({
         textViewToggles={hasText && !previewing}
         outlineToggle={
           hasText && !previewing ? { onOpen: () => setSymbolPickerSeq((value) => value + 1) } : undefined
+        }
+        // Hidden for an external file (nothing to blame) and for the rendered
+        // pane; `available: false` is git refusing, which the tooltip explains.
+        blameToggle={
+          hasText && !previewing && !external
+            ? { on: blameEnabled, available: blame.status !== "failed" }
+            : undefined
         }
       />
       {!previewing && (

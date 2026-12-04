@@ -82,7 +82,22 @@ describe("useExplorerViewPrefs", () => {
       sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
       renderWhitespace: "selection",
       lineNumbers: "on",
+      blame: false,
     });
+  });
+
+  it("keeps inline blame off until it is asked for, and then remembers it", () => {
+    // It is not free: one `git blame` per file opened, and the annotation makes
+    // a line of code end somewhere other than the code.
+    expect(readViewPrefs().blame).toBe(false);
+
+    useExplorerViewPrefs.getState().toggleBlame();
+    expect(useExplorerViewPrefs.getState().blame).toBe(true);
+    expect(readViewPrefs().blame).toBe(true);
+
+    // A stored non-boolean is ignored rather than coerced.
+    window.localStorage.setItem("multica_explorer_view_prefs", JSON.stringify({ blame: "yes" }));
+    expect(readViewPrefs().blame).toBe(false);
   });
 
   it("remembers the sidebar width, and clamps a stored one", () => {

@@ -4,6 +4,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_BLAME_CHANNEL,
   EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
@@ -24,6 +25,7 @@ import {
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerChangeSet,
   type ExplorerBranchState,
+  type ExplorerBlame,
   type ExplorerCommit,
   type ExplorerExternalFile,
   type ExplorerFailure,
@@ -49,6 +51,7 @@ import {
   parsePorcelain,
   parseSubmoduleStatus,
 } from "./explorer-git-parse";
+import { parseBlamePorcelain } from "./blame-parse";
 import { existingDirectory, failure, resolveInside } from "./explorer-paths";
 import { classifyExternal, discoverGoRoots, readExternalFile } from "./explorer-external";
 import {
@@ -670,8 +673,7 @@ async function collectFileHistory(
   root: string,
   path: string,
   limit: number,
-): Promise<{ revisions: ExplorerCommit[]; truncated: boolean }> {
-  // `--follow` tracks the file across renames, which is what a reader expects
+): Promise<{ revisions: ExplorerCommit[]; truncated: boolean }> {  // `--follow` tracks the file across renames, which is what a reader expects
   // from a timeline; it only accepts a single pathspec, hence no other filters.
   const out = await git(root, [
     "log",
@@ -685,6 +687,24 @@ async function collectFileHistory(
   const revisions = parseCommitLog(out);
   const truncated = revisions.length > limit;
   return { revisions: truncated ? revisions.slice(0, limit) : revisions, truncated };
+}
+
+/**
+ * Which commit last touched each line, for the inline annotation.
+ *
+ * No `.catch(() => "")` here, deliberately: an empty answer would render as "no
+ * annotations at all", which reads as the feature being broken. A failure
+ * returns a failure reason and the viewer says "无法读取作者信息" instead.
+ *
+ * `--line-porcelain` rather than `--porcelain` because the renderer wants one
+ * record per line; the extra bytes are the size of one file's history, not of
+ * the repository's. The output is capped by the parser, not by `-L`, so the
+ * ceiling applies to what came back rather than to a line range the caller
+ * would have to guess.
+ */
+async function collectBlame(root: string, path: string): Promise<ExplorerBlame> {
+  const out = await git(root, ["blame", "--line-porcelain", "--", path]);
+  return parseBlamePorcelain(out);
 }
 
 /**
@@ -1719,6 +1739,32 @@ export function setupExplorerIpc(): void {
         return ok(
           await collectFileHistory(resolved.root, path, clampLimit(requested, DEFAULT_HISTORY_LIMIT)),
         );
+      } catch (error) {
+        if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
+        return failure("failed", error instanceof Error ? error.message : undefined);
+      }
+    },
+  );
+
+  ipcMain.handle(
+    EXPLORER_BLAME_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<ExplorerBlame>> => {
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
+      if ("ok" in resolved) return resolved;
+      if (typeof path !== "string" || path.length === 0) return failure("outside-root");
+
+      const inside = await resolveInside(resolved.root, path);
+      if (typeof inside !== "string") return inside;
+
+      try {
+        return ok(await collectBlame(resolved.root, path));
       } catch (error) {
         if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
         return failure("failed", error instanceof Error ? error.message : undefined);

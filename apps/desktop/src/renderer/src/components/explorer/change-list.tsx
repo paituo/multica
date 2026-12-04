@@ -6,7 +6,7 @@ import type {
   ExplorerFileEntry,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
-import { statusBadgeClass, statusLetter } from "./status-badge";
+import { isConflictStatus, statusBadgeClass, statusLetter } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
 
 type ListState =
@@ -122,19 +122,14 @@ function inWorktree(column: string | null | undefined): boolean {
 }
 
 /**
- * Porcelain's seven conflicted pairs: `DD AU UD UA DU AA UU`.
- *
- * They are checked before the two-column split because a conflict is not "a
- * change on some side of the index" — its two sides are unmerged stages 1/2/3,
- * and listing it as staged-or-unstaged alongside ordinary edits is how a
- * conflicted file gets committed by accident. VS Code gives them their own
- * "Merge Changes" section; so does this list.
+ * Porcelain's seven conflicted pairs live in `status-badge.ts`, next to the
+ * letter they are rendered as — the change list and the file tree both have to
+ * agree, and `!` in one surface next to `U` in the other was exactly the drift
+ * that rule exists to prevent. Re-exported here because this list is where the
+ * grouping decision is made and where callers look for it.
  */
-const CONFLICT_PAIRS = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
-
 export function isConflicted(entry: ExplorerFileEntry): boolean {
-  const pair = `${entry.indexStatus ?? " "}${entry.worktreeStatus ?? " "}`;
-  return CONFLICT_PAIRS.has(pair);
+  return isConflictStatus(entry.indexStatus, entry.worktreeStatus);
 }
 
 /**
@@ -240,9 +235,10 @@ function FileRow({
   const slash = entry.path.lastIndexOf("/");
   const directory = showDirectory && slash >= 0 ? shortenDirectory(entry.path.slice(0, slash + 1)) : "";
   const name = slash >= 0 ? entry.path.slice(slash + 1) : entry.path;
-  // `U` for untracked, as in VS Code; the word lives in the accessible name so
-  // a 10 px badge never has to fit three Chinese characters.
-  const letter = statusLetter(entry.status, entry.untracked) ?? "?";
+  // `U` for untracked, `!` for unmerged, as in VS Code; the word lives in the
+  // accessible name so a 10 px badge never has to fit three Chinese characters.
+  const conflicted = isConflicted(entry);
+  const letter = statusLetter(entry.status, entry.untracked, conflicted) ?? "?";
 
   return (
     <button
@@ -260,10 +256,16 @@ function FileRow({
       ].join(" ")}
       style={{ paddingLeft: depth * INDENT_PX + 8 }}
       // The tooltip carries the word the badge abbreviates to one letter.
-      title={entry.untracked ? `${entry.path} · ${strings.untracked}` : entry.path}
+      title={
+        conflicted
+          ? `${entry.path} · ${strings.conflict}`
+          : entry.untracked
+            ? `${entry.path} · ${strings.untracked}`
+            : entry.path
+      }
     >
       <span
-        className={`shrink-0 rounded-sm px-1 text-[10px] font-medium uppercase tabular-nums ${statusBadgeClass(entry.status, entry.untracked)}`}
+        className={`shrink-0 rounded-sm px-1 text-[10px] font-medium uppercase tabular-nums ${statusBadgeClass(entry.status, entry.untracked, conflicted)}`}
       >
         {letter}
       </span>
