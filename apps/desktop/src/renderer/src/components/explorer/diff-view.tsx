@@ -50,11 +50,13 @@ const UNCHANGED_REGION = {
  * It matters: in inline view with the default, Monaco reserves a ~20 px strip
  * for the original editor and lets *both* gutters print, so every unchanged row
  * reads "147147". Turning it on collapses that strip to zero width, which is
- * what VS Code's inline diff looks like.
+ * what VS Code's inline diff looks like. It has to be pushed **both ways**:
+ * setting it only when switching to inline left the split view with the
+ * original gutter hidden for the rest of the session.
  */
-const INLINE_ONLY: monaco.editor.IDiffEditorOptions = {
-  hideOriginalLineNumbers: true,
-} as unknown as monaco.editor.IDiffEditorOptions;
+function originalGutter(inline: boolean): monaco.editor.IDiffEditorOptions {
+  return { hideOriginalLineNumbers: inline } as unknown as monaco.editor.IDiffEditorOptions;
+}
 
 export function DiffView({
   pair,
@@ -110,13 +112,18 @@ export function DiffView({
   const [changeIndex, setChangeIndex] = useState(-1);
 
   const renderable = pair.problem === null;
+  const empty = pair.original.length === 0 && pair.modified.length === 0;
   useCtrlWheelZoom(hostRef, zoomCode, renderable);
 
   // --- editor lifecycle ----------------------------------------------------
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!monacoReady || !host) return;
+    // The host div only exists once the pair is renderable and not empty, so the
+    // editor has to be created *when it appears*, not merely when Monaco is
+    // ready: a tab that first showed "binary" and later got a text pair used to
+    // stay blank forever, because `monacoReady` never changed again.
+    if (!monacoReady || !renderable || empty || !host) return;
 
     const editor = monaco.editor.createDiffEditor(host, {
       ...BASE_EDITOR_OPTIONS,
@@ -139,7 +146,7 @@ export function DiffView({
       for (const model of modelsRef.current) model.dispose();
       modelsRef.current = [];
     };
-  }, [monacoReady]);
+  }, [monacoReady, renderable, empty]);
 
   // Two documents, re-created whenever the pair changes. A disposed model must
   // never be the editor's current model, so the swap happens before the old
@@ -176,8 +183,7 @@ export function DiffView({
       wordWrap: wordWrap ? "on" : "off",
       fontSize,
       ignoreTrimWhitespace,
-      // Only meaningful in inline view; the split view keeps its two gutters.
-      ...(layout === "inline" ? INLINE_ONLY : null),
+      ...originalGutter(layout === "inline"),
       hideUnchangedRegions: {
         enabled: collapseUnchanged,
         ...UNCHANGED_REGION,
@@ -202,6 +208,9 @@ export function DiffView({
     const editor = editorRef.current;
     if (!editor) return;
     const sync = () => {
+      // `getLineChanges` is null until Monaco has computed the diff; treating
+      // that as "0 changes" is what left the counter at 0 for the whole
+      // session, because the effect never ran again once the editor existed.
       const changes = editor.getLineChanges();
       setChangeCount(changes?.length ?? 0);
       setChangeIndex(changeUnderCaret(editor, changes));
@@ -217,7 +226,9 @@ export function DiffView({
       diffSubscription.dispose();
       cursorSubscription.dispose();
     };
-  }, [pair, renderable]);
+    // `monacoReady`/`empty` re-run this once the editor actually exists: on the
+    // first pass the creation effect has not produced one yet.
+  }, [pair, renderable, monacoReady, empty]);
 
   const goToDiff = useCallback((direction: "next" | "previous") => {
     const editor = editorRef.current;
@@ -232,8 +243,13 @@ export function DiffView({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
-      if (target?.isContentEditable) return;
+      // Monaco keeps its input in a hidden `<textarea class="inputarea">`, so
+      // "the target is a textarea" is true whenever the editor has focus — the
+      // guard used to swallow F7 exactly where it is most needed. Only inputs
+      // outside the editor (the toolbar's) keep their keys.
+      const inEditor = target !== null && (hostRef.current?.contains(target) ?? false);
+      if (!inEditor && target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+      if (!inEditor && target?.isContentEditable) return;
 
       if (event.key === "F7") {
         event.preventDefault();
@@ -264,8 +280,6 @@ export function DiffView({
       </div>
     );
   }
-
-  const empty = pair.original.length === 0 && pair.modified.length === 0;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
