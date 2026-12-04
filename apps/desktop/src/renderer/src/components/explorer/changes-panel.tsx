@@ -46,6 +46,7 @@ export function ChangesPanel({
   reveal,
   onOpenDiff,
   onOpenCommitFile,
+  onFilesChanged,
   strings,
 }: {
   target: ExplorerTarget;
@@ -61,6 +62,11 @@ export function ChangesPanel({
   reveal?: { repoId: string | null; path: string; seq: number } | null;
   onOpenDiff: (repoId: string, entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide) => void;
   onOpenCommitFile: (repoId: string, rev: ExplorerCommit, path: string) => void;
+  /**
+   * The index or the history moved (a stage, an unstage, a commit). The window
+   * bumps its refresh token so the tree's badges and every open diff catch up.
+   */
+  onFilesChanged?: () => void;
   strings: ExplorerStrings;
 }) {
   const view = useExplorerViewPrefs((pref) => pref.changesView);
@@ -229,6 +235,7 @@ export function ChangesPanel({
                         : null
                     }
                     onOpenDiff={(entry, base, side) => onOpenDiff(repo.id, entry, base, side)}
+                    onFilesChanged={onFilesChanged}
                     strings={strings}
                   />
                 </div>

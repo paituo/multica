@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Folder } from "@multica/ui/icons";
+import { ChevronDown, ChevronRight, Folder, Minus, Plus } from "@multica/ui/icons";
 import type {
   ExplorerChangeSet,
   ExplorerDiffSide,
   ExplorerFileEntry,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
+import { fillTemplate } from "./search-results";
+import { writeFailureText } from "./entry-ops";
 import { isConflictStatus, statusBadgeClass, statusLetter } from "./status-badge";
 import type { ExplorerStrings } from "./strings";
 
@@ -221,6 +223,8 @@ function FileRow({
   depth,
   showDirectory,
   selected,
+  checked = null,
+  onToggleCheck,
   onOpen,
   strings,
 }: {
@@ -229,6 +233,12 @@ function FileRow({
   showDirectory: boolean;
   /** True when this file's diff is the tab on screen. */
   selected: boolean;
+  /**
+   * Tri-state: `null` means this row has no checkbox at all. A conflicted file
+   * gets none — staging an unresolved merge does not mean what the tick says.
+   */
+  checked?: boolean | null;
+  onToggleCheck?: () => void;
   onOpen: () => void;
   strings: ExplorerStrings;
 }) {
@@ -241,29 +251,42 @@ function FileRow({
   const letter = statusLetter(entry.status, entry.untracked, conflicted) ?? "?";
 
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      aria-current={selected ? "true" : undefined}
-      // Read by the reveal scroll and by the component tests: the row's identity
-      // is its path, not its position.
-      data-change-row={entry.path}
-      className={[
-        "flex w-full items-center gap-2 rounded-sm py-[3px] pr-2 text-left text-[12px] leading-5",
-        // VS Code keeps the open file's row highlighted in the change list, so
-        // the reader can see which row the diff on the right belongs to.
-        selected ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
-      ].join(" ")}
-      style={{ paddingLeft: depth * INDENT_PX + 8 }}
-      // The tooltip carries the word the badge abbreviates to one letter.
-      title={
-        conflicted
-          ? `${entry.path} · ${strings.conflict}`
-          : entry.untracked
-            ? `${entry.path} · ${strings.untracked}`
-            : entry.path
-      }
-    >
+    // The checkbox sits beside the row rather than inside it: a button may not
+    // contain another interactive element, and this row *is* a button.
+    <div className="flex items-center">
+      {checked !== null && (
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => onToggleCheck?.()}
+          aria-label={`${entry.path} · ${strings.selectForStage}`}
+          data-change-check={entry.path}
+          className="ml-1 size-3 shrink-0 accent-[var(--primary)]"
+        />
+      )}
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-current={selected ? "true" : undefined}
+        // Read by the reveal scroll and by the component tests: the row's identity
+        // is its path, not its position.
+        data-change-row={entry.path}
+        className={[
+          "flex min-w-0 flex-1 items-center gap-2 rounded-sm py-[3px] pr-2 text-left text-[12px] leading-5",
+          // VS Code keeps the open file's row highlighted in the change list, so
+          // the reader can see which row the diff on the right belongs to.
+          selected ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
+        ].join(" ")}
+        style={{ paddingLeft: depth * INDENT_PX + 8 }}
+        // The tooltip carries the word the badge abbreviates to one letter.
+        title={
+          conflicted
+            ? `${entry.path} · ${strings.conflict}`
+            : entry.untracked
+              ? `${entry.path} · ${strings.untracked}`
+              : entry.path
+        }
+      >
       <span
         className={`shrink-0 rounded-sm px-1 text-[10px] font-medium uppercase tabular-nums ${statusBadgeClass(entry.status, entry.untracked, conflicted)}`}
       >
@@ -281,8 +304,9 @@ function FileRow({
           </span>
         )}
       </span>
-      <DiffStat additions={entry.additions ?? 0} deletions={entry.deletions ?? 0} />
-    </button>
+        <DiffStat additions={entry.additions ?? 0} deletions={entry.deletions ?? 0} />
+      </button>
+    </div>
   );
 }
 
@@ -323,6 +347,8 @@ function TreeRows({
   depth,
   collapsed,
   selectedPath,
+  picks,
+  onTogglePick,
   onToggle,
   onOpenDiff,
   strings,
@@ -331,6 +357,9 @@ function TreeRows({
   depth: number;
   collapsed: Set<string>;
   selectedPath: string | null;
+  /** Null when this group has no checkboxes (conflicts). */
+  picks: Set<string> | null;
+  onTogglePick: (path: string) => void;
   onToggle: (path: string) => void;
   onOpenDiff: (entry: ExplorerFileEntry) => void;
   strings: ExplorerStrings;
@@ -346,6 +375,8 @@ function TreeRows({
               depth={depth}
               showDirectory={false}
               selected={selectedPath === node.path}
+              checked={picks ? picks.has(node.path) : null}
+              onToggleCheck={() => onTogglePick(node.path)}
               strings={strings}
               onOpen={() => node.entry && onOpenDiff(node.entry)}
             />
@@ -361,6 +392,8 @@ function TreeRows({
                 depth={depth + 1}
                 collapsed={collapsed}
                 selectedPath={selectedPath}
+                picks={picks}
+                onTogglePick={onTogglePick}
                 onToggle={onToggle}
                 onOpenDiff={onOpenDiff}
                 strings={strings}
@@ -395,6 +428,7 @@ export function ChangeList({
   showUntracked = true,
   reveal = null,
   onOpenDiff,
+  onFilesChanged,
   strings,
 }: {
   target: ExplorerTarget;
@@ -416,12 +450,21 @@ export function ChangeList({
    * staged group opens HEAD↔index, everything else HEAD↔disk.
    */
   onOpenDiff: (entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide) => void;
+  /** The index or the history moved; the whole window has to catch up. */
+  onFilesChanged?: () => void;
   strings: ExplorerStrings;
 }) {
   const [state, setState] = useState<ListState>({ status: "loading" });
   const scrollRef = useRef<HTMLDivElement | null>(null);
   /** Sequence number of the reveal last scrolled to. */
   const revealedSeq = useRef(0);
+  /** Ticks in the unstaged group, waiting to be staged. */
+  const [stagePicks, setStagePicks] = useState<Set<string>>(() => new Set());
+  /** Ticks in the staged group, waiting to be taken back out. */
+  const [unstagePicks, setUnstagePicks] = useState<Set<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [message, setMessage] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -488,6 +531,94 @@ export function ChangeList({
     [entries],
   );
 
+  const stagedCount = groups.find((group) => group.id === "staged")?.entries.length ?? 0;
+
+  /**
+   * A tick refers to a row, and a refresh can remove that row. Dropping the
+   * selection on every refresh is the honest choice: keeping it would stage a
+   * path the reader can no longer see, possibly one that was just committed.
+   */
+  useEffect(() => {
+    setStagePicks(new Set());
+    setUnstagePicks(new Set());
+  }, [refreshToken]);
+
+  const toggleIn = (
+    setter: (update: (previous: Set<string>) => Set<string>) => void,
+    path: string,
+  ) => {
+    setter((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  /**
+   * Every write here ends with `onFilesChanged`: the index changed, so the
+   * tree's badges, the diffs and this list are all stale. Nothing is written
+   * without the reader having asked twice — a tick and a button, or a message
+   * and a button.
+   */
+  const runStage = async (paths: string[]) => {
+    if (paths.length === 0 || busy) return;
+    setBusy(true);
+    setNotice(null);
+    const result = await window.desktopAPI.explorer.stage(target, paths, { repoId });
+    setBusy(false);
+    if (!result.ok) {
+      setNotice(writeFailureText(strings, result.reason, strings.stageFailed));
+      return;
+    }
+    setStagePicks(new Set());
+    onFilesChanged?.();
+  };
+
+  const runUnstage = async (paths: string[]) => {
+    if (paths.length === 0 || busy) return;
+    setBusy(true);
+    setNotice(null);
+    const result = await window.desktopAPI.explorer.unstage(target, paths, { repoId });
+    setBusy(false);
+    if (!result.ok) {
+      setNotice(writeFailureText(strings, result.reason, strings.unstageFailed));
+      return;
+    }
+    setUnstagePicks(new Set());
+    onFilesChanged?.();
+  };
+
+  const runCommit = async () => {
+    if (busy) return;
+    const text = message.trim();
+    if (text.length === 0) {
+      setNotice(strings.commitEmptyMessage);
+      return;
+    }
+    if (stagedCount === 0) {
+      setNotice(strings.nothingStaged);
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    const result = await window.desktopAPI.explorer.commit(target, text, { repoId });
+    setBusy(false);
+    if (!result.ok) {
+      // `nothing-staged` means the index emptied since this list was read —
+      // say that, rather than the generic failure text.
+      setNotice(
+        result.reason === "nothing-staged"
+          ? strings.nothingStaged
+          : writeFailureText(strings, result.reason, strings.commitFailed),
+      );
+      return;
+    }
+    setMessage("");
+    setNotice(fillTemplate(strings.commitDone, { summary: result.summary }));
+    onFilesChanged?.();
+  };
+
   /**
    * Bring a revealed row into view.
    *
@@ -525,6 +656,83 @@ export function ChangeList({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {/*
+       * The commit box sits above the list, as in VS Code: the message is typed
+       * first and the commit is the second, explicit act. Nothing stages itself
+       * on the way — a commit that silently picked up the rest of the working
+       * tree would make this list a liar.
+       */}
+      <div className="flex flex-col gap-1 px-2 pb-1" data-commit-box={repoId ?? "root"}>
+        <textarea
+          value={message}
+          onChange={(event) => {
+            setMessage(event.target.value);
+            setNotice(null);
+          }}
+          onKeyDown={(event) => {
+            // Ctrl/Cmd+Enter is VS Code's commit chord. Plain Enter has to stay
+            // a newline: a subject and a body are one message.
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault();
+              void runCommit();
+            }
+          }}
+          rows={2}
+          placeholder={strings.commitMessagePlaceholder}
+          aria-label={strings.commitMessagePlaceholder}
+          spellCheck={false}
+          data-commit-message=""
+          className="w-full resize-none rounded-md border border-input bg-background px-1.5 py-1 text-[11px] outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+        />
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void runCommit()}
+            disabled={busy}
+            data-commit-button=""
+            title={strings.commit}
+            className="shrink-0 rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+          >
+            {strings.commit}
+          </button>
+          <span className="min-w-0 flex-1 truncate text-[10px] tabular-nums text-muted-foreground">
+            {fillTemplate(strings.stagedCount, { count: stagedCount })}
+          </span>
+        </div>
+        {notice && (
+          <p className="text-[10px] text-muted-foreground" data-commit-notice="">
+            {notice}
+          </p>
+        )}
+      </div>
+
+      {(stagePicks.size > 0 || unstagePicks.size > 0) && (
+        <div className="flex items-center gap-1 px-2 pb-1">
+          {stagePicks.size > 0 && (
+            <button
+              type="button"
+              onClick={() => void runStage([...stagePicks])}
+              disabled={busy}
+              data-stage-selected=""
+              className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary ring-1 ring-primary/40 disabled:opacity-50"
+            >
+              {fillTemplate(strings.stageSelected, { count: stagePicks.size })}
+            </button>
+          )}
+          {unstagePicks.size > 0 && (
+            <button
+              type="button"
+              onClick={() => void runUnstage([...unstagePicks])}
+              disabled={busy}
+              data-unstage-selected=""
+              className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground ring-1 ring-border hover:bg-accent disabled:opacity-50"
+            >
+              {fillTemplate(strings.unstageSelected, { count: unstagePicks.size })}
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="flex items-center gap-2 px-3 pb-1 text-[11px] text-muted-foreground">
         <span className="tabular-nums">
           {entries.length} {strings.filesChanged}
@@ -542,6 +750,15 @@ export function ChangeList({
               view={view}
               base={state.changes.base}
               selectedPath={selectedPath}
+              picks={
+                group.id === "unstaged" ? stagePicks : group.id === "staged" ? unstagePicks : null
+              }
+              busy={busy}
+              onTogglePick={(path) =>
+                toggleIn(group.id === "staged" ? setUnstagePicks : setStagePicks, path)
+              }
+              onStageAll={group.id === "unstaged" ? () => void runStage(pathsOf(group)) : undefined}
+              onUnstageAll={group.id === "staged" ? () => void runUnstage(pathsOf(group)) : undefined}
               onOpenDiff={onOpenDiff}
               strings={strings}
             />
@@ -550,6 +767,11 @@ export function ChangeList({
       )}
     </div>
   );
+}
+
+/** The paths of one group, for the header's "all of them" action. */
+function pathsOf(group: ChangeGroup): string[] {
+  return group.entries.map((entry) => entry.path);
 }
 /**
  * One collapsible group of the change list — VS Code's "Staged Changes" and
@@ -564,6 +786,11 @@ function ChangeGroupSection({
   view,
   base,
   selectedPath,
+  picks,
+  busy,
+  onTogglePick,
+  onStageAll,
+  onUnstageAll,
   onOpenDiff,
   strings,
 }: {
@@ -571,6 +798,13 @@ function ChangeGroupSection({
   view: "list" | "tree";
   base: string | null;
   selectedPath: string | null;
+  /** Null for a group whose rows carry no checkbox (conflicts). */
+  picks: Set<string> | null;
+  busy: boolean;
+  onTogglePick: (path: string) => void;
+  /** Set only for the group the action makes sense in. */
+  onStageAll?: () => void;
+  onUnstageAll?: () => void;
   onOpenDiff: (entry: ExplorerFileEntry, base: string | null, side: ExplorerDiffSide) => void;
   strings: ExplorerStrings;
 }) {
@@ -590,30 +824,53 @@ function ChangeGroupSection({
     });
   };
 
+  /** The whole group in one click — the action VS Code puts on the header. */
+  const bulk = group.id === "staged" ? onUnstageAll : group.id === "unstaged" ? onStageAll : undefined;
+  const bulkLabel = group.id === "staged" ? strings.unstageAll : strings.stageAll;
+
   return (
     <section>
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-1 rounded-sm px-2 py-[3px] text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-accent/40"
-      >
-        {open ? (
-          <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-        ) : (
-          <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+      <div className="flex items-center gap-1 rounded-sm pr-1 hover:bg-accent/40">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-1 px-2 py-[3px] text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground"
+        >
+          {open ? (
+            <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span className="min-w-0 flex-1 truncate">
+            {group.id === "staged"
+              ? strings.stagedChanges
+              : group.id === "conflicted"
+                ? strings.mergeChanges
+                : strings.changes}
+          </span>
+          <span className="shrink-0 tabular-nums normal-case tracking-normal text-muted-foreground/70">
+            {group.entries.length}
+          </span>
+        </button>
+        {bulk && (
+          <button
+            type="button"
+            onClick={bulk}
+            disabled={busy}
+            aria-label={bulkLabel}
+            title={bulkLabel}
+            data-change-bulk={group.id}
+            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+          >
+            {group.id === "staged" ? (
+              <Minus className="size-3" aria-hidden="true" />
+            ) : (
+              <Plus className="size-3" aria-hidden="true" />
+            )}
+          </button>
         )}
-        <span className="min-w-0 flex-1 truncate">
-          {group.id === "staged"
-            ? strings.stagedChanges
-            : group.id === "conflicted"
-              ? strings.mergeChanges
-              : strings.changes}
-        </span>
-        <span className="shrink-0 tabular-nums normal-case tracking-normal text-muted-foreground/70">
-          {group.entries.length}
-        </span>
-      </button>
+      </div>
       {open &&
         (view === "list" ? (
           group.entries.map((entry) => (
@@ -623,6 +880,8 @@ function ChangeGroupSection({
               depth={0}
               showDirectory
               selected={selectedPath === entry.path}
+              checked={picks ? picks.has(entry.path) : null}
+              onToggleCheck={() => onTogglePick(entry.path)}
               strings={strings}
               onOpen={() => onOpenDiff(entry, base, side)}
             />
@@ -633,6 +892,8 @@ function ChangeGroupSection({
             depth={0}
             collapsed={collapsed}
             selectedPath={selectedPath}
+            picks={picks}
+            onTogglePick={onTogglePick}
             onToggle={toggle}
             onOpenDiff={(entry) => onOpenDiff(entry, base, side)}
             strings={strings}

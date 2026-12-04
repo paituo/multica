@@ -1056,6 +1056,7 @@ function ExplorerBody({
                         reveal={changeReveal}
                         onOpenDiff={openDiff}
                         onOpenCommitFile={openCommitDiff}
+                        onFilesChanged={refreshFiles}
                         strings={strings}
                       />
                     )}
