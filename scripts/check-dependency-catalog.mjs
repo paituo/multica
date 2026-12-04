@@ -38,7 +38,15 @@ export function parseWorkspaceManifest(source) {
   const packages = [];
   const catalog = new Map();
   let section = null;
-  for (const raw of source.split("\n")) {
+  for (const rawLine of source.split("\n")) {
+    // Strip the CR before anything else. This file is checked out with CRLF on
+    // Windows (`core.autocrlf`), and `\r` is a line terminator to the regex
+    // engine: `.` will not consume it, so `/:.*$/` silently fails to truncate
+    // `packages:\r` and every section name keeps its colon. The result was a
+    // parser that returned zero packages and an empty catalog on Windows — the
+    // check then reported the allowlisted-but-gone violation below instead of
+    // saying anything about the actual dependencies.
+    const raw = rawLine.replace(/\r$/, "");
     const line = raw.replace(/\s+#.*$/, "");
     if (!line.trim() || line.trimStart().startsWith("#")) continue;
     if (!/^\s/.test(line)) {

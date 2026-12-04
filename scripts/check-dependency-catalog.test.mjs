@@ -35,6 +35,28 @@ onlyBuiltDependencies:
   );
 });
 
+test("parses the same manifest when it is checked out with CRLF", () => {
+  // Windows checkouts give this file CRLF. `\r` is a line terminator to the
+  // regex engine, so `/:.*$/` cannot truncate `packages:\r` — the section name
+  // keeps its colon and *nothing* is parsed. The check then reported the
+  // allowlisted-but-gone violation instead of the real state of the tree,
+  // which is worse than failing: it named the wrong problem.
+  const lf = `packages:
+  - apps/*
+
+catalog:
+  react: 19.2.3 # trailing comment
+  typescript: npm:@typescript/typescript6@6.0.2
+`;
+  const { packages, catalog } = parseWorkspaceManifest(lf.replace(/\n/g, "\r\n"));
+  assert.deepEqual(packages, ["apps/*"]);
+  assert.deepEqual([...catalog], [
+    ["react", "19.2.3"],
+    ["typescript", "npm:@typescript/typescript6@6.0.2"],
+  ]);
+  assert.deepEqual(parseWorkspaceManifest(lf).catalog.size, catalog.size);
+});
+
 test("rejects a dependency shared by two workspaces without catalog:", () => {
   const violations = catalogViolations({
     catalog: new Map(),
