@@ -63,7 +63,12 @@ function defineThemes(): void {
       "editorGutter.background": "#ffffff",
       "editorLineNumber.foreground": "#a1a1aa",
       "editorLineNumber.activeForeground": "#52525b",
-      "editor.lineHighlightBackground": "#00000000",
+      // `renderLineHighlight: "line"` needs a colour that is actually visible:
+      // it used to be fully transparent, which silently disabled the feature.
+      "editor.lineHighlightBackground": "#f4f4f5",
+      "editor.lineHighlightBorder": "#00000000",
+      "editorStickyScroll.background": "#f4f4f5",
+      "editorStickyScrollHoverBackground": "#e4e4e7",
       "editor.selectionBackground": "#3b82f633",
       "editorWidget.background": "#ffffff",
       "editorWidget.border": "#e4e4e7",
@@ -92,7 +97,10 @@ function defineThemes(): void {
       "editorGutter.background": "#09090b",
       "editorLineNumber.foreground": "#52525b",
       "editorLineNumber.activeForeground": "#a1a1aa",
-      "editor.lineHighlightBackground": "#00000000",
+      "editor.lineHighlightBackground": "#18181b",
+      "editor.lineHighlightBorder": "#00000000",
+      "editorStickyScroll.background": "#18181b",
+      "editorStickyScrollHoverBackground": "#27272a",
       "editor.selectionBackground": "#3b82f655",
       "editorWidget.background": "#18181b",
       "editorWidget.border": "#27272a",
@@ -164,18 +172,45 @@ export { languageFor, MONACO_LANGUAGE_IDS } from "./languages";
 export const BASE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
   readOnly: true,
   domReadOnly: true,
-  // The explorer has its own gutter width and overview ruler; Monaco's
-  // equivalents would duplicate them.
-  minimap: { enabled: false },
+  /**
+   * The editor features below are VS Code's defaults, restored one by one.
+   *
+   * An earlier revision turned all of them off with the note "the explorer has
+   * its own gutter and overview ruler; Monaco's equivalents would duplicate
+   * them". That was rationalisation, not a reason: this window is a *reader*,
+   * and folding, sticky scroll, occurrence highlighting, the current-line
+   * highlight, bracket guides and the minimap are what make long code readable
+   * there. Nothing here duplicates a hand-drawn gutter — the gutter is Monaco's
+   * own line numbers.
+   *
+   * `glyphMargin` stays off: it exists for breakpoints and diagnostic icons,
+   * neither of which is drawn yet.
+   */
+  minimap: {
+    enabled: true,
+    // Glyph shapes instead of characters: a 6 px column cannot render glyphs.
+    renderCharacters: false,
+    maxColumn: 100,
+    showSlider: "mouseover",
+  },
   glyphMargin: false,
-  folding: false,
+  folding: true,
+  foldingHighlight: true,
+  /** VS Code: the chevrons appear on hover, keeping the gutter quiet. */
+  showFoldingControls: "mouseover",
   lineDecorationsWidth: 4,
   lineNumbersMinChars: 3,
-  renderLineHighlight: "none",
+  renderLineHighlight: "line",
   scrollBeyondLastLine: false,
   contextmenu: false,
-  occurrencesHighlight: "off",
-  selectionHighlight: false,
+  occurrencesHighlight: "singleFile",
+  selectionHighlight: true,
+  bracketPairColorization: { enabled: true },
+  guides: {
+    indentation: true,
+    bracketPairs: true,
+    highlightActiveIndentation: true,
+  },
   quickSuggestions: false,
   suggestOnTriggerCharacters: false,
   /**
@@ -196,8 +231,7 @@ export const BASE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOpt
     alwaysConsumeMouseWheel: false,
   },
   padding: { top: 6, bottom: 6 },
-  stickyScroll: { enabled: false },
-  guides: { indentation: false, bracketPairs: false },
+  stickyScroll: { enabled: true, maxLineCount: 5 },
 };
 
 export { monaco };
