@@ -142,7 +142,10 @@ describe("RipgrepJsonParser", () => {
       {
         path: "a.ts",
         totalMatches: 1,
-        matches: [{ line: 1, column: 7, length: 3, preview: "const foo = 1;" }],
+        // `text` is the matched span itself. It is what lets replace re-read the
+        // file and check the hit is still on that text before overwriting it —
+        // see `search-replace.ts`.
+        matches: [{ line: 1, column: 7, length: 3, preview: "const foo = 1;", text: "foo" }],
       },
     ]);
   });
