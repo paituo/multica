@@ -123,17 +123,16 @@
 
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
 |---|---|---|---|---|---|
-| G-01 | minimap | `editor.minimap.enabled` 默认 true | 关闭 | 右侧出现 minimap，悬停显示滑块；窄窗（<640px）自动隐藏 | 待办 |
-| G-02 | 代码折叠 | `folding` + `Ctrl+Shift+[ / ]`、`Ctrl+K Ctrl+0/J` | 关闭 | 折叠箭头可用；四个键位都能折叠/展开；折叠态在刷新后保留 | 待办 |
-| G-03 | sticky scroll | `editor.stickyScroll.enabled` 默认 true | 关闭 | 滚动超过一屏时顶部叠出当前作用域行，点击可跳 | 待办 |
-| G-04 | 缩进/括号参考线 + 括号着色 | `guides.indentation` / `bracketPairColorization` | 全关 | 有竖向缩进线；嵌套括号三色可辨；光标处括号对高亮 | 待办 |
-| G-05 | 当前符号出现处高亮 | `occurrencesHighlight: "singleFile"` | `off` | 光标落在标识符上，同文件其它出现处有淡底 | 待办 |
-| G-06 | 选中同词高亮 | `selectionHighlight` 默认 true | false | 选中一个词，其它同词高亮 | 待办 |
-| G-07 | 当前行高亮 | `renderLineHighlight: "line"` | `none` | 光标所在行有整行底色 | 待办 |
-| G-08 | 空白字符显示开关 | `renderWhitespace`（视图菜单） | 无 | 工具栏可切换 `selection/all/none`，选择随标签持久化 | 待办 |
-| G-09 | 行号模式 | `editor.lineNumbers` on/off/relative | 固定 on | 工具栏可切三态；relative 下显示相对行号 | 待办 |
-| G-10 | 转到行 | `Ctrl+G` | Monaco 自带，未验证 | 按 `Ctrl+G` 弹出输入框，输入 `120:5` 跳到 120 行 5 列 | 待办 |
-
+| G-01 | minimap | `editor.minimap.enabled` 默认 true | 已打开 | 右侧出现 minimap，悬停显示滑块；窄窗（<640px）自动隐藏 | 已完成 c0c74ff10 |
+| G-02 | 代码折叠 | `folding` + `Ctrl+Shift+[ / ]`、`Ctrl+K Ctrl+0/J` | 已打开并绑定键位 | 折叠箭头可用；四个键位都能折叠/展开；折叠态在刷新后保留 | 已完成 e62b1ec2 |
+| G-03 | sticky scroll | `editor.stickyScroll.enabled` 默认 true | 已打开 | 滚动超过一屏时顶部叠出当前作用域行，点击可跳 | 已完成 c0c74ff10 |
+| G-04 | 缩进/括号参考线 + 括号着色 | `guides.indentation` / `bracketPairColorization` | 已打开 | 有竖向缩进线；嵌套括号三色可辨；光标处括号对高亮 | 已完成 c0c74ff10 |
+| G-05 | 当前符号出现处高亮 | `occurrencesHighlight: "singleFile"` | 已打开 | 光标落在标识符上，同文件其它出现处有淡底 | 已完成 c0c74ff10 |
+| G-06 | 选中同词高亮 | `selectionHighlight` 默认 true | 已打开 | 选中一个词，其它同词高亮 | 已完成 c0c74ff10 |
+| G-07 | 当前行高亮 | `renderLineHighlight: "line"` | 已打开（主题色原为全透明，已补） | 光标所在行有整行底色 | 已完成 c0c74ff10 |
+| G-08 | 空白字符显示开关 | `renderWhitespace`（视图菜单） | 无 | 工具栏可切换 `selection/all/none`，选择随标签持久化 | 待办（要加菜单文案，等 strings.ts 空出） |
+| G-09 | 行号模式 | `editor.lineNumbers` on/off/relative | 固定 on | 工具栏可切三态；relative 下显示相对行号 | 待办（同上） |
+| G-10 | 转到行 | `Ctrl+G` | Monaco 自带 | 按 `Ctrl+G` 弹出输入框，输入 `120:5` 跳到 120 行 5 列 | 待人工核对（Monaco 默认键位，未额外绑定） |
 ### L1 标签与导航
 
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
@@ -222,3 +221,42 @@ pnpm run typecheck:web
 | 日期 | 变更 |
 |---|---|
 | 2026-12-04 | 建表：P 组 11 条、G 组 39 条；P-05/P-06 因 Git 三类提交视图的并发改动挂起 |
+
+## 7. 进度看板（滚动更新）
+
+> 每完成一批就在这里改状态，并回填提交号。**这里是唯一的"做到哪儿了"，聊天记录不算。**
+
+### P 组
+
+| ID | 结论 | 提交 | 验收证据 |
+|---|---|---|---|
+| P-01 | 已完成 | `ae62b1ec2` | typecheck/web + explorer 16 文件全绿；人工：刷新后不再出现 `Cannot add model`，滚动位置保留 |
+| P-02 | 已完成 | `9ed4b9005` | 人工：diff 工具栏出现 `1 / N 处变更`，箭头可用 |
+| P-03 | 已完成 | `9ed4b9005` | 人工：先开二进制 diff 再开文本 diff，不再空白 |
+| P-04 | 已完成 | `9ed4b9005` | 人工：点进正文后 F7 生效；工具栏输入框内不抢键 |
+| P-05 | 挂起 | — | 依赖三分组工作落盘（`explorer-ipc.ts` 冲突） |
+| P-06 | 挂起 | — | 同上 |
+| P-07 | 已完成 | `6f2083f0e` | `repository-locate.test.ts` 5 例；人工：F12 跳转后只一个标签且树选中 |
+| P-08 | 已完成 | `1f8ec4568` | `session.test.ts` 2 例（error 事件不抛、分帧/排空） |
+| P-09 | 已完成 | `ae62b1ec2` | 人工：3 个标签按一次 `Ctrl+Shift+O` 只弹 1 个 |
+| P-10 | 已完成 | `c0c74ff10` | 人工：300 行 Go 文件有折叠/当前行/同词/缩进线/minimap/sticky |
+| P-11 | 已完成 | `9ed4b9005` | 人工：并排→内联→并排三个来回，左侧行号仍在 |
+
+### G 组
+
+| 层 | 已完成 | 剩余 |
+|---|---|---|
+| L1 编辑器渲染 | G-01 ~ G-07 | G-08、G-09（要文案）、G-10（待人工核对） |
+| L1 标签与导航 | 无 | G-11 ~ G-16 |
+| L3 语言与诊断 | 无 | G-17 ~ G-20（G-21 需裁决） |
+| L4 搜索 | 无 | G-22、G-24 ~ G-27（G-23 需裁决） |
+| L2 树与文件操作 | 无 | G-28、G-33、G-34（G-29 ~ G-32 需裁决） |
+| L5 Git 深化 | G-35（另一批工作已落） | G-36 ~ G-38（G-39 需裁决） |
+
+### 下一步（按顺序）
+
+1. 人工核对 P 组与 L1 的观感项，回填"未通过"的条目。
+2. P-05 / P-06：`filePair` 增加 `side` 参数 + git 失败向上抛。
+3. G-11 ~ G-14（标签预览态、拖拽、溢出、历史导航）——纯前端，一次做完。
+4. G-17 Problems 面板 + G-18 语义高亮——诊断数据已在回流，缺消费方。
+5. G-22 ripgrep——与"正则移出主进程"合并做。
