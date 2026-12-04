@@ -123,6 +123,39 @@ export async function findLanguageServer(): Promise<
  * server's own behaviour, so a missing dependency shows up as a diagnostic
  * instead of a silent edit.
  */
+/**
+ * Wire one session's pipes.
+ *
+ * Split out of `startSession` for one reason: the failure mode that used to
+ * take the whole main process down lives here. `stdin` is a **writable stream**,
+ * so a dead server surfaces as an asynchronous `'error'` event (EPIPE,
+ * `ERR_STREAM_DESTROYED`) — an exception `try { write() } catch` can never see.
+ * Without a listener Node reports it as an uncaught exception and closes every
+ * window. Exporting this lets a unit test destroy a stream and prove the session
+ * reports itself dead instead.
+ */
+export function wirePipes(
+  pipes: {
+    stdin: NodeJS.WritableStream;
+    stdout: NodeJS.ReadableStream;
+    stderr: NodeJS.ReadableStream;
+  },
+  handlers: {
+    onMessage: (message: unknown) => void;
+    onLog: (chunk: Buffer) => void;
+    onDead: (reason: string) => void;
+  },
+): void {
+  const decoder = new LspFrameDecoder();
+  pipes.stdout.on("data", (chunk: Buffer) => {
+    for (const message of decoder.push(chunk)) handlers.onMessage(message);
+  });
+  // `gopls` writes logs to stderr, not protocol frames. Draining it is
+  // mandatory: an unread pipe fills and blocks the server mid-request.
+  pipes.stderr.on("data", (chunk: Buffer) => handlers.onLog(chunk));
+  pipes.stdin.on("error", (error: Error) => handlers.onDead(`stdin error: ${describe(error)}`));
+}
+
 export async function startSession(root: string, key: string): Promise<LspSession | StartFailure> {
   const server = await findLanguageServer();
   if (!server.ok) return { ok: false, reason: "no-server", message: "gopls not found" };
@@ -141,7 +174,6 @@ export async function startSession(root: string, key: string): Promise<LspSessio
     return { ok: false, reason: "failed", message: describe(error) };
   }
 
-  const decoder = new LspFrameDecoder();
   const listeners = new Set<(message: unknown) => void>();
   const exitListeners = new Set<(code: number | null) => void>();
   let alive = true;
@@ -168,13 +200,13 @@ export async function startSession(root: string, key: string): Promise<LspSessio
     }
   };
 
-  child.stdout.on("data", (chunk: Buffer) => {
-    for (const message of decoder.push(chunk)) emit(message);
-  });
-  // `gopls` writes logs here, not protocol frames. Draining it is mandatory:
-  // an unread pipe fills and blocks the server mid-request.
-  child.stderr.on("data", (chunk: Buffer) => {
-    serverLog(chunk);
+  wirePipes(child, {
+    onMessage: emit,
+    onLog: serverLog,
+    onDead: (reason) => {
+      serverLog(Buffer.from(`${reason}\n`));
+      finish(null);
+    },
   });
   child.on("error", (error) => {
     serverLog(Buffer.from(`spawn error: ${describe(error)}\n`));
@@ -189,7 +221,16 @@ export async function startSession(root: string, key: string): Promise<LspSessio
     send(message) {
       if (!alive) return;
       try {
-        child.stdin.write(encodeLspMessage(message));
+        // The callback covers a write that was accepted and then failed; the
+        // `'error'` listener above covers the stream itself. Either one flips
+        // `alive`, so the registry tears the session down instead of handing a
+        // corpse to the next viewer.
+        child.stdin.write(encodeLspMessage(message), (error) => {
+          if (error) {
+            serverLog(Buffer.from(`stdin write failed: ${describe(error)}\n`));
+            finish(null);
+          }
+        });
       } catch {
         finish(null);
       }
