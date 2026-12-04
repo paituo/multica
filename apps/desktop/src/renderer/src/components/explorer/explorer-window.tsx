@@ -60,6 +60,7 @@ import { SearchPanel } from "./search-panel";
 import { SidebarResizer } from "./sidebar-resizer";
 import { useExplorerStrings, type ExplorerStrings } from "./strings";
 import { computeTabLabels } from "./tab-labels";
+import { locateInRepos } from "./repository-locate";
 import { FileTimeline } from "./timeline";
 import { IssueWindow } from "../issue-window";
 import { TRAFFIC_LIGHT_CLEARANCE } from "../window-toolbar";
@@ -381,12 +382,22 @@ function ExplorerBody({
       const { path: absolute, origin, relative } = result.location;
 
       if (origin === "worktree" && relative) {
+        /*
+         * `relative` comes back relative to the *window root*, while a tab is
+         * identified by "repository + path inside that repository" and the tree
+         * lists files the same way. Using the raw value meant a jumped-to file
+         * became a second tab beside the one the tree had opened, never got
+         * selected in the tree, and lost its `autoReveal`.
+         */
+        const home = locateInRepos(repos, relative);
+        const path = home?.path ?? relative;
+        const repoId = home?.repoId ?? null;
         openTab({
-          id: explorerTabId("file", relative, null),
+          id: explorerTabId("file", path, repoId),
           kind: "file",
-          title: relative,
-          path: relative,
-          repoId: null,
+          title: path,
+          path,
+          repoId,
           line: location.line,
           column: location.column,
         });
@@ -403,7 +414,7 @@ function ExplorerBody({
         column: location.column,
       });
     },
-    [openTab],
+    [openTab, repos],
   );
 
   const openDiff = useCallback(

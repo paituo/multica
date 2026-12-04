@@ -1,9 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExplorerRepoEntry } from "../../../../shared/explorer-api";
 import type { ExplorerWindowContext } from "../../../../shared/explorer-window";
 import { useExplorerTabs, explorerTabId } from "@/stores/explorer-tabs";
-import { locateInRepos } from "./explorer-window";
 import { EXPLORER_STRINGS } from "./strings";
 
 // The three complaints this file exists for:
