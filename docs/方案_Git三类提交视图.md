@@ -1,8 +1,8 @@
 # 方案：变更面板的"三类提交"视图（未提交 / 未推送 / 已推送）
 
-> 状态：**待裁决**（本轮只出方案，未改代码）
+> 状态：**已实现（形态 A）**。实现记录与偏离说明见 `docs/日志_2026-12-04.md` §7。
 > 日期：2026-12-04 ｜ 适用：`apps/desktop` 任务探查窗口的 Source Control 视图
-> 关联日志：`docs/日志_2026-12-04.md`（第二轮 §6）
+> 关联日志：`docs/日志_2026-12-04.md`（第二轮 §6、第三轮 §7）
 
 ---
 
@@ -43,8 +43,12 @@
 | 上游 | `rev-parse --abbrev-ref --symbolic-full-name @{upstream}` | 无上游（新分支未 push）→ `upstream=null` |
 | 领先/落后 | `rev-list --left-right --count @{upstream}...HEAD` | 同上 → 都为 0 |
 | 未推送列表 | `log -n N --format=… @{upstream}..HEAD` | 无上游时退化为 `base..HEAD` |
-| 已推送专有 | `log -n N --format=… <merge-base>..@{upstream}` | 无上游 → 空 |
-| 兜底基线 | `merge-base HEAD @{upstream}`，失败再试 `merge-base HEAD origin/HEAD` | 都没有 → 只显示第一、二组 |
+| 已推送专有 | `log -n N --format=… <base>..@{upstream}` | 无上游 → 空 |
+| 基线 `base` | `merge-base HEAD <origin/HEAD｜origin/main｜origin/master>`，依次回退；都没有再退化为 `@{upstream}` | 全无 → 只显示第一、二组 |
+
+> **实现时修正**：初稿把 `base` 写成 `merge-base HEAD @{upstream}`，这在**已同步**时等于 HEAD，
+> `base..@{upstream}` 恒为空——最该看到清单的时刻反而清空。现行实现以默认分支岔点作 `base`，
+> 提交合并进默认分支后才自然消失，与"本分支专有"一致。
 
 已覆盖的边界：
 
