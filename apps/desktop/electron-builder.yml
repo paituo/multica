@@ -35,6 +35,20 @@ protocols:
       - multica
 asarUnpack:
   - resources/**
+  # `@vscode/ripgrep` ships one compiled binary, and a binary that only exists
+  # inside app.asar cannot be executed: `fs` happily reports the path, but
+  # `spawn` has no file to run. Unpacking is what turns that path into a real
+  # executable.
+  #
+  # The glob covers two shapes on purpose. Since 1.18 the wrapper package is
+  # pure JS and the binary lives in a per-platform optional dependency
+  # (`@vscode/ripgrep-win32-x64`, `-darwin-arm64`, …), so unpacking only
+  # `@vscode/ripgrep/**` would leave the executable inside the archive — the
+  # failure would look like "ripgrep is installed but never used". The leading
+  # `**/` is there because pnpm keeps the real files under
+  # `node_modules/.pnpm/<pkg>/node_modules/<pkg>/` and electron-builder only
+  # rewrites the hoisted link.
+  - "**/node_modules/@vscode/ripgrep*/**"
 # Publishes `minimumSystemVersion` (Darwin kernel floor) into latest-mac.yml /
 # latest-x64-mac.yml so installed macOS 12 clients skip updates they cannot
 # launch. See scripts/mac-update-floor.cjs for why this can't be plain config.

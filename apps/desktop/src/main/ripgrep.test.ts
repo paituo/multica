@@ -3,7 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildRipgrepArgs, RipgrepJsonParser, resolveRipgrepBinary } from "./ripgrep";
+import { buildRipgrepArgs, RipgrepJsonParser, resolveRipgrepBinary, unpackedBinaryPath } from "./ripgrep";
 
 /**
  * The ripgrep backend's decisions, tested without the binary.
@@ -130,6 +130,37 @@ describe("buildRipgrepArgs", () => {
   it("carries the per-file size ceiling", () => {
     const args = buildRipgrepArgs("foo", { maxFileBytes: 512 });
     expect(args[args.indexOf("--max-filesize") + 1]).toBe("512");
+  });
+});
+
+describe("unpackedBinaryPath", () => {
+  /**
+   * The packaged app's failure mode is silent: `fs` answers for a path inside
+   * app.asar, so a probe that only asked "does it exist" would report ripgrep
+   * as available and then fail to spawn it. These pin the one transform that
+   * stands between that and a working binary.
+   */
+  it("moves a Windows path out of the archive", () => {
+    expect(
+      unpackedBinaryPath("C:\\Program Files\\Multica\\resources\\app.asar\\node_modules\\@vscode\\ripgrep\\bin\\rg.exe"),
+    ).toBe(
+      "C:\\Program Files\\Multica\\resources\\app.asar.unpacked\\node_modules\\@vscode\\ripgrep\\bin\\rg.exe",
+    );
+  });
+
+  it("moves a POSIX path out of the archive", () => {
+    expect(unpackedBinaryPath("/Applications/Multica.app/Contents/Resources/app.asar/node_modules/@vscode/ripgrep/bin/rg"))
+      .toBe("/Applications/Multica.app/Contents/Resources/app.asar.unpacked/node_modules/@vscode/ripgrep/bin/rg");
+  });
+
+  it("leaves an unpackaged path alone", () => {
+    const dev = "D:/GoProjects/multica/node_modules/@vscode/ripgrep/bin/rg.exe";
+    expect(unpackedBinaryPath(dev)).toBe(dev);
+  });
+
+  it("does not append twice to a path that is already unpacked", () => {
+    const already = "/opt/Multica/resources/app.asar.unpacked/node_modules/@vscode/ripgrep/bin/rg";
+    expect(unpackedBinaryPath(already)).toBe(already);
   });
 });
 

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import type { ExplorerSearchMatch } from "../shared/explorer-api";
 
 /**
@@ -15,11 +16,13 @@ import type { ExplorerSearchMatch } from "../shared/explorer-api";
  * (`buildRipgrepArgs`, `RipgrepJsonParser`) so the semantics can be tested
  * without the binary installed; the spawning lives in `explorer-ipc.ts`.
  *
- * The binary is not bundled. `resolveRipgrepBinary` looks in three places and
- * returns null when none has it, in which case the Node walker runs — with the
- * same options and the same ceilings, so a missing `rg` changes the speed, not
- * the answer. `ExplorerSearchResult.engine` reports which one ran, so this is
- * never a guess from the outside.
+ * The binary comes from `@vscode/ripgrep`, which is a real dependency now:
+ * `resolveRipgrepBinary` looks in three places (explicit override, the bundled
+ * package, then `rg` on `PATH`) and returns null when none has it, in which case
+ * the Node walker runs — with the same options and the same ceilings, so a
+ * missing `rg` changes the speed, not the answer.
+ * `ExplorerSearchResult.engine` reports which one ran, so this is never a guess
+ * from the outside.
  */
 
 /** Where `resolveRipgrepBinary` looks before falling back to `rg` on `PATH`. */
@@ -360,21 +363,55 @@ export function resetRipgrepBinaryCache(): void {
 }
 
 /**
- * `@vscode/ripgrep`'s binary, when the package happens to be installed.
+ * `@vscode/ripgrep`'s binary, wherever this build keeps it.
  *
- * Resolved dynamically and swallowed on failure: it is intentionally not a
- * dependency, so this must be a probe and not an import that can break the
- * build. A packaged desktop build can add it plus `asarUnpack` without touching
- * this file.
+ * Since 1.18 that package is a pure-JS wrapper: `rgPath` is `require.resolve`
+ * of a *per-platform* optional dependency (`@vscode/ripgrep-win32-x64`, …), so
+ * the answer already points at a real file on disk rather than a path built by
+ * hand. When the platform package for `process.arch` was never installed the
+ * wrapper throws instead of returning undefined, which lands in the same catch
+ * — an x64 build made on an arm64 host is exactly that case, and the fallback
+ * walker is the honest outcome there.
+ *
+ * Resolved through `require` rather than a static import so a checkout that has
+ * not run `pnpm install` yet falls through to `rg` on `PATH` instead of failing
+ * at import time. The module is ESM, which `require` reaches because the
+ * runtime is Node 22+ (Electron 44); if that ever stops being true the catch
+ * turns it into "no ripgrep", not a crash.
  */
 function bundledRipgrepPath(): string | null {
+  let resolved: string | null;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const loaded = require("@vscode/ripgrep") as { rgPath?: unknown };
-    return typeof loaded.rgPath === "string" ? loaded.rgPath : null;
+    resolved = typeof loaded.rgPath === "string" ? loaded.rgPath : null;
   } catch {
     return null;
   }
+  if (resolved === null) return null;
+
+  // In a packaged app the path points inside `app.asar`. `existsSync` says yes
+  // (Electron's asar layer answers for the archive) but `spawn` cannot execute
+  // a file that has no real inode — the editable copy lives in
+  // `app.asar.unpacked`, which is what `asarUnpack` produces. Prefer it when it
+  // is there, and otherwise hand back what the package said so the `--version`
+  // probe decides.
+  const unpacked = unpackedBinaryPath(resolved);
+  if (unpacked !== resolved && existsSync(unpacked)) return unpacked;
+  return resolved;
+}
+
+/**
+ * Rewrite a path inside `app.asar` to its `app.asar.unpacked` twin.
+ *
+ * A pure string transform so it can be tested without an archive on hand. The
+ * separator is captured rather than assumed: `@vscode/ripgrep` builds `rgPath`
+ * with `path.join`, so a Windows build gives backslashes while macOS and Linux
+ * builds give slashes, and rewriting only one of them would leave ripgrep
+ * broken on exactly one platform.
+ */
+export function unpackedBinaryPath(candidate: string): string {
+  return candidate.replace(/([\\/])app\.asar([\\/])/, "$1app.asar.unpacked$2");
 }
 
 function canRun(binary: string): Promise<boolean> {
