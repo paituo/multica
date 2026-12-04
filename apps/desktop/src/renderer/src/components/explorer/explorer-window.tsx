@@ -66,6 +66,8 @@ import { useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
 import { ChangesPanel } from "./changes-panel";
 import { DiffView } from "./diff-view";
 import { FilePanel } from "./file-panel";
+import { EntryPrompt, type PromptRequest } from "./entry-prompt";
+import { joinPath, nameOf, renamedPath, writeFailureText } from "./entry-ops";
 import { countProblems, groupProblems } from "./problems";
 import { ProblemsPanel, useProblemMarkers } from "./problems-panel";
 import { FileViewer } from "./file-viewer";
@@ -729,6 +731,114 @@ function ExplorerBody({
     [target],
   );
 
+  /**
+   * One pending write command, waiting for the name the reader is about to type.
+   *
+   * All three create/rename flows need exactly one string, so they share one
+   * dialog and one state slot rather than three booleans that could disagree.
+   * `repoId` rides along because the command has to be addressed to the section
+   * that raised it — one window can hold seven checkouts.
+   */
+  const [pendingEntry, setPendingEntry] = useState<
+    | { kind: "create"; repoId: string; parentDir: string; entryKind: "file" | "directory" }
+    | { kind: "rename"; repoId: string; path: string }
+    | null
+  >(null);
+  /** Message from the last failed attempt; the dialog stays open while set. */
+  const [entryError, setEntryError] = useState<string | null>(null);
+
+  const promptNewEntry = useCallback(
+    (repoId: string, parentDir: string, entryKind: "file" | "directory") => {
+      setEntryError(null);
+      setPendingEntry({ kind: "create", repoId, parentDir, entryKind });
+    },
+    [],
+  );
+
+  const promptRename = useCallback((repoId: string, path: string) => {
+    setEntryError(null);
+    setPendingEntry({ kind: "rename", repoId, path });
+  }, []);
+
+  /**
+   * Run the pending command, then refresh.
+   *
+   * A failure keeps the dialog open with the reason instead of closing and
+   * flashing a toast: the reader is one keystroke away from a valid name, and a
+   * message that disappears before they look at it is not an answer.
+   */
+  const submitEntry = useCallback(
+    async (value: string) => {
+      if (!pendingEntry) return;
+      const explorer = window.desktopAPI.explorer;
+      const options = { repoId: pendingEntry.repoId };
+
+      if (pendingEntry.kind === "create") {
+        const path = joinPath(pendingEntry.parentDir, value);
+        const result = await explorer.createEntry(target, path, {
+          ...options,
+          kind: pendingEntry.entryKind,
+        });
+        if (!result.ok) {
+          setEntryError(writeFailureText(strings, result.reason, strings.createFailed));
+          return;
+        }
+      } else {
+        const nextPath = renamedPath(pendingEntry.path, value);
+        if (nextPath !== pendingEntry.path) {
+          const result = await explorer.renameEntry(target, pendingEntry.path, nextPath, options);
+          if (!result.ok) {
+            setEntryError(writeFailureText(strings, result.reason, strings.renameFailed));
+            return;
+          }
+        }
+      }
+
+      setPendingEntry(null);
+      setEntryError(null);
+      // The tree re-reads on the next token; the file that was just created is
+      // also opened so the reader can start typing into it, like VS Code.
+      setRefreshToken((value2) => value2 + 1);
+      if (pendingEntry.kind === "create" && pendingEntry.entryKind === "file") {
+        openFile(pendingEntry.repoId, joinPath(pendingEntry.parentDir, value), { preview: false });
+      }
+    },
+    [pendingEntry, strings, target, openFile],
+  );
+
+  const deleteEntryFor = useCallback(
+    async (repoId: string, path: string, isDir: boolean) => {
+      // A native confirm rather than a custom dialog: this is the one command
+      // that destroys something, and the OS dialog is the one the reader
+      // already knows how to answer.
+      const template = isDir ? strings.deleteFolderConfirm : strings.deleteFileConfirm;
+      const message = template.replace("{name}", nameOf(path));
+      if (!window.confirm(message)) return;
+
+      const result = await window.desktopAPI.explorer.deleteEntry(target, path, { repoId });
+      if (!result.ok) {
+        window.alert(writeFailureText(strings, result.reason, strings.deleteFailed));
+        return;
+      }
+      if (!result.trashed) window.alert(strings.deleteNoTrash);
+      setRefreshToken((value) => value + 1);
+    },
+    [strings, target],
+  );
+
+  const moveEntryFor = useCallback(
+    async (repoId: string, path: string, targetDir: string) => {
+      const nextPath = targetDir.length === 0 ? nameOf(path) : `${targetDir}/${nameOf(path)}`;
+      const result = await window.desktopAPI.explorer.renameEntry(target, path, nextPath, { repoId });
+      if (!result.ok) {
+        window.alert(writeFailureText(strings, result.reason, strings.moveFailed));
+        return;
+      }
+      setRefreshToken((value) => value + 1);
+    },
+    [strings, target],
+  );
+
   const showTabInFolder = useCallback(
     async (tab: ExplorerTab) => {
       const path = tabRelativePath(tab);
@@ -888,6 +998,12 @@ function ExplorerBody({
                             onCopyRelativePath: (path) => void copyRelativePathFor(path),
                             onShowInFolder: (repoId, path) => void showInFolderFor(repoId, path),
                             onCopyPaths: (repoId, paths) => void copyPathsFor(repoId, paths),
+                            onNewEntry: promptNewEntry,
+                            onRenameEntry: promptRename,
+                            onDeleteEntry: (repoId, path, isDir) =>
+                              void deleteEntryFor(repoId, path, isDir),
+                            onMoveEntry: (repoId, path, targetDir) =>
+                              void moveEntryFor(repoId, path, targetDir),
                           }}
                           onOpen={openFile}
                           strings={strings}
@@ -1051,9 +1167,58 @@ function ExplorerBody({
             </div>
           </section>
         </div>
+        {/*
+         * One dialog for every "type a name" command. Mounted at the window's
+         * root so it covers the sidebar *and* the editor: creating a file from
+         * a deep tree row must not open a prompt inside a scrolled panel.
+         */}
+        {pendingEntry && (
+          <EntryPrompt
+            request={promptFor(pendingEntry, strings)}
+            error={entryError}
+            onSubmit={(value) => void submitEntry(value)}
+            onCancel={() => {
+              setPendingEntry(null);
+              setEntryError(null);
+            }}
+          />
+        )}
       </div>
     </div>
   );
+}
+
+/**
+ * The dialog's copy for the command in flight.
+ *
+ * Separated from the handler so both the create and rename cases read the same
+ * way, and so the destination directory is named in the hint — "New File" alone
+ * leaves the reader guessing which of seven checkouts it lands in.
+ */
+function promptFor(
+  pending:
+    | { kind: "create"; repoId: string; parentDir: string; entryKind: "file" | "directory" }
+    | { kind: "rename"; repoId: string; path: string },
+  strings: ExplorerStrings,
+): PromptRequest {
+  if (pending.kind === "create") {
+    return {
+      title: pending.entryKind === "file" ? strings.newFile : strings.newFolder,
+      label: strings.entryNameLabel,
+      initialValue: "",
+      confirm: strings.entryPromptConfirm,
+      cancel: strings.entryPromptCancel,
+      hint: pending.parentDir.length === 0 ? "/" : pending.parentDir,
+    };
+  }
+  return {
+    title: strings.renameEntry,
+    label: strings.entryNameLabel,
+    initialValue: nameOf(pending.path),
+    confirm: strings.entryPromptConfirm,
+    cancel: strings.entryPromptCancel,
+    hint: pending.path,
+  };
 }
 
 /**

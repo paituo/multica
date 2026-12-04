@@ -7,6 +7,7 @@ import type {
 } from "../../../../shared/explorer-api";
 import { ChangesPanel } from "./changes-panel";
 import { commitDate, commitTotals } from "./commit-list";
+import { canDropInto } from "./entry-ops";
 import { FileTree, type FileTreeActions } from "./file-tree";
 import { EXPLORER_STRINGS } from "./strings";
 
@@ -717,5 +718,183 @@ describe("FileTree order, icons and selection", () => {
     // "Copy path".
     expect(await screen.findByText(strings.copyPath)).toBeInTheDocument();
     expect(screen.queryByText(new RegExp(strings.copySelectedPaths))).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * The write-shaped commands: create, rename, delete and drag-to-move.
+ *
+ * Only the wiring is asserted here — which directory a menu item names, which
+ * source path a drop carries, and which drops are refused. The IPC calls
+ * themselves are covered by `explorer-ipc.test.ts` against a real repository,
+ * and the path arithmetic by `entry-ops.test.ts`.
+ */
+describe("FileTree write commands", () => {
+  const files = ["src/app.ts", "src/deep/util.ts", "README.md"];
+
+  function makeActions() {
+    return {
+      onOpen: vi.fn(),
+      onCopyPath: vi.fn(),
+      onCopyRelativePath: vi.fn(),
+      onShowInFolder: vi.fn(),
+      onNewEntry: vi.fn(),
+      onRenameEntry: vi.fn(),
+      onDeleteEntry: vi.fn(),
+      onMoveEntry: vi.fn(),
+    };
+  }
+
+  function renderTree(actions: ReturnType<typeof makeActions>) {
+    const utils = render(
+      <FileTree
+        files={files}
+        selectedPath={null}
+        filter=""
+        expanded={new Set(["src", "src/deep"])}
+        onToggle={vi.fn()}
+        actions={actions as FileTreeActions}
+        onOpen={vi.fn()}
+        strings={strings}
+      />,
+    );
+    return utils;
+  }
+
+  /** A stand-in for `DataTransfer`, which jsdom does not implement. */
+  function transfer() {
+    const data = new Map<string, string>();
+    return {
+      data,
+      api: {
+        setData: (key: string, value: string) => data.set(key, value),
+        getData: (key: string) => data.get(key) ?? "",
+        effectAllowed: "none",
+        dropEffect: "none",
+      },
+    };
+  }
+
+  it("scopes 'new file' to the row's own directory", async () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+
+    // A file row creates beside itself…
+    fireEvent.contextMenu(container.querySelector('[data-path="src/app.ts"]')!, {
+      clientX: 40,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(await screen.findByText(strings.newFile));
+    expect(actions.onNewEntry).toHaveBeenCalledWith("src", "file");
+  });
+
+  it("scopes 'new folder' to a folder row itself", async () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+
+    fireEvent.contextMenu(container.querySelector('[data-path="src/deep"]')!, {
+      clientX: 40,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(await screen.findByText(strings.newFolder));
+    expect(actions.onNewEntry).toHaveBeenCalledWith("src/deep", "directory");
+  });
+
+  it("offers rename and delete on a folder row, which has no 'open' command", async () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+
+    fireEvent.contextMenu(container.querySelector('[data-path="src/deep"]')!, {
+      clientX: 40,
+      clientY: 20,
+      button: 2,
+    });
+    // A folder row used to have no menu at all; "new file in this folder" is
+    // the reason it has one now.
+    expect(screen.queryByText(strings.openFile)).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByText(strings.renameEntry));
+    expect(actions.onRenameEntry).toHaveBeenCalledWith("src/deep");
+  });
+
+  it("reports whether a delete targets a directory", async () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+
+    fireEvent.contextMenu(container.querySelector('[data-path="src/deep"]')!, {
+      clientX: 40,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(await screen.findByText(strings.deleteEntry));
+    // The confirmation copy differs for a folder, so the flag has to travel.
+    expect(actions.onDeleteEntry).toHaveBeenCalledWith("src/deep", true);
+  });
+
+  it("puts the dragged path on the transfer", () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+    const { data, api } = transfer();
+
+    fireEvent.dragStart(container.querySelector('[data-path="src/app.ts"]')!, {
+      dataTransfer: api,
+    });
+    expect(data.get("application/x-multica-path")).toBe("src/app.ts");
+    expect(api.effectAllowed).toBe("move");
+  });
+
+  it("accepts a drop on a folder and reports the destination", () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+    const { api } = transfer();
+    api.setData("application/x-multica-path", "README.md");
+
+    const folder = container.querySelector('[data-path="src/deep"]')!;
+    // `fireEvent` returns false when the handler called `preventDefault` — that
+    // is the browser's own "this is a valid drop target" signal.
+    expect(fireEvent.dragOver(folder, { dataTransfer: api })).toBe(false);
+    expect(fireEvent.drop(folder, { dataTransfer: api })).toBe(false);
+    expect(actions.onMoveEntry).toHaveBeenCalledWith("README.md", "src/deep");
+  });
+
+  it("refuses a drop that would not move anything or would move a folder into itself", () => {
+    const actions = makeActions();
+    const { container } = renderTree(actions);
+    const { api } = transfer();
+
+    // `src/deep/util.ts` is already in `src/deep`: a no-op, not a move.
+    api.setData("application/x-multica-path", "src/deep/util.ts");
+    const folder = container.querySelector('[data-path="src/deep"]')!;
+    expect(fireEvent.dragOver(folder, { dataTransfer: api })).toBe(true);
+    expect(fireEvent.drop(folder, { dataTransfer: api })).toBe(true);
+    expect(actions.onMoveEntry).not.toHaveBeenCalled();
+
+    // A folder cannot be dropped into its own descendant.
+    expect(canDropInto("src", "src/deep")).toBe(false);
+  });
+
+  it("only makes rows draggable when a move command is wired", () => {
+    const withoutMove: FileTreeActions = {
+      onOpen: vi.fn(),
+      onCopyPath: vi.fn(),
+      onCopyRelativePath: vi.fn(),
+      onShowInFolder: vi.fn(),
+    };
+    const { container } = render(
+      <FileTree
+        files={files}
+        selectedPath={null}
+        filter=""
+        expanded={new Set(["src"])}
+        onToggle={vi.fn()}
+        actions={withoutMove}
+        onOpen={vi.fn()}
+        strings={strings}
+      />,
+    );
+    // In a read-only window a drag would only ever end in a cancelled drop.
+    const row = container.querySelector('[data-path="src/app.ts"]')!;
+    expect(row).toHaveAttribute("draggable", "false");
   });
 });

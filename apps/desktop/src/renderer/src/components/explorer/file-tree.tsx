@@ -8,7 +8,18 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { ChevronDown, ChevronRight, Copy, ExternalLink, FileText, FolderOpen } from "@multica/ui/icons";
+import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  FilePlus,
+  FileText,
+  FolderOpen,
+  FolderPlus,
+  PencilLine,
+  Trash2,
+} from "@multica/ui/icons";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -17,6 +28,7 @@ import {
   ContextMenuTrigger,
 } from "@multica/ui/components/ui/context-menu";
 import { compareNodes, type FileSortMode } from "./file-sort";
+import { canDropInto, dropDirectory } from "./entry-ops";
 import { orderedSelection, rangeSelected, toggleSelected } from "./file-selection";
 import { FileTypeIcon } from "./file-type-icon";
 import { statusColorClass, statusLetter, type FileStatusDecoration } from "./status-badge";
@@ -39,6 +51,20 @@ export type FileTreeActions = {
    * batch of resolutions, not a string join.
    */
   onCopyPaths?: (paths: string[]) => void;
+  /**
+   * Create inside `parentDir` ("" is the repository root). The caller owns the
+   * prompt and the IPC call; the tree only decides *which* directory the row
+   * meant, which is the folder itself or the file's parent.
+   */
+  onNewEntry?: (parentDir: string, kind: "file" | "directory") => void;
+  onRenameEntry?: (path: string) => void;
+  onDeleteEntry?: (path: string, isDir: boolean) => void;
+  /**
+   * Move one entry into a directory — the drop half of drag-and-drop. The
+   * refusal rules (no-op, into itself) live in `entry-ops.ts` so they can be
+   * tested without a browser drag event.
+   */
+  onMoveEntry?: (path: string, targetDir: string) => void;
 };
 
 /**
@@ -455,6 +481,9 @@ function TreeRows({
           : null;
         /** This row is one of several picked rows: the menu may act on all of them. */
         const inMultiSelection = selection.size > 1 && selection.has(node.path);
+        /** Where "new file"/"new folder" lands when asked for from this row. */
+        const createDir = dropDirectory(node.path, node.dir);
+        const droppable = Boolean(actions?.onMoveEntry) && node.dir;
         const row = (
             <button
               type="button"
@@ -465,6 +494,42 @@ function TreeRows({
               onDoubleClick={() => {
                 if (!node.dir) onOpen(node.path, { preview: false });
               }}
+              draggable={Boolean(actions?.onMoveEntry)}
+              onDragStart={(event) => {
+                // The drag payload is the path itself: the drop handler needs
+                // to know what moved, and the browser keeps it across the fold.
+                event.dataTransfer.setData("text/plain", node.path);
+                event.dataTransfer.setData("application/x-multica-path", node.path);
+                event.dataTransfer.effectAllowed = "move";
+              }}
+              // Only folders accept a drop, and `preventDefault` on dragover is
+              // what makes the cursor say "you may drop here" at all.
+              onDragOver={
+                droppable
+                  ? (event) => {
+                      const source = event.dataTransfer.getData("application/x-multica-path");
+                      if (!source || !canDropInto(source, node.path)) return;
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = "move";
+                    }
+                  : undefined
+              }
+              onDrop={
+                droppable
+                  ? (event) => {
+                      const source =
+                        event.dataTransfer.getData("application/x-multica-path") ||
+                        event.dataTransfer.getData("text/plain");
+                      // Refuse *before* claiming the event: `preventDefault` on
+                      // an invalid drop is what makes the browser believe the
+                      // move happened, and it also swallows the drop that a
+                      // valid target further up would have taken.
+                      if (!source || !canDropInto(source, node.path)) return;
+                      event.preventDefault();
+                      actions?.onMoveEntry?.(source, node.path);
+                    }
+                  : undefined
+              }
               // Roving tabindex: the tree container is the single tab stop, the
               // arrow keys move between rows (see `onKeyDown`). A row stays
               // focusable — `tabIndex={-1}` only removes it from tab order.
@@ -543,11 +608,13 @@ function TreeRows({
         );
         return (
           <Fragment key={node.path}>
-            {node.dir || !actions ? (
+            {!actions ? (
               row
             ) : (
-              // VS Code's explorer row menu: open, copy path (absolute and
-              // workspace-relative), reveal in the OS file manager.
+              // VS Code's explorer menu: create inside, rename, delete, then the
+              // read-shaped commands. Folders get the same menu — "new file in
+              // this folder" is the whole reason the folder row exists — while
+              // a file row scopes creation to its own directory.
               <ContextMenu>
                 <ContextMenuTrigger render={row} />
                 <ContextMenuContent>
@@ -567,11 +634,43 @@ function TreeRows({
                       <ContextMenuSeparator />
                     </>
                   )}
-                  <ContextMenuItem onClick={() => actions.onOpen(node.path, { preview: false })}>
-                    <FileText />
-                    {strings.openFile}
-                  </ContextMenuItem>
-                  <ContextMenuSeparator />
+                  {actions.onNewEntry && (
+                    <>
+                      <ContextMenuItem onClick={() => actions.onNewEntry?.(createDir, "file")}>
+                        <FilePlus />
+                        {strings.newFile}
+                      </ContextMenuItem>
+                      <ContextMenuItem onClick={() => actions.onNewEntry?.(createDir, "directory")}>
+                        <FolderPlus />
+                        {strings.newFolder}
+                      </ContextMenuItem>
+                      <ContextMenuSeparator />
+                    </>
+                  )}
+                  {actions.onRenameEntry && (
+                    <ContextMenuItem onClick={() => actions.onRenameEntry?.(node.path)}>
+                      <PencilLine />
+                      {strings.renameEntry}
+                    </ContextMenuItem>
+                  )}
+                  {actions.onDeleteEntry && (
+                    <ContextMenuItem onClick={() => actions.onDeleteEntry?.(node.path, node.dir)}>
+                      <Trash2 />
+                      {strings.deleteEntry}
+                    </ContextMenuItem>
+                  )}
+                  {(actions.onNewEntry || actions.onRenameEntry || actions.onDeleteEntry) && (
+                    <ContextMenuSeparator />
+                  )}
+                  {!node.dir && (
+                    <>
+                      <ContextMenuItem onClick={() => actions.onOpen(node.path, { preview: false })}>
+                        <FileText />
+                        {strings.openFile}
+                      </ContextMenuItem>
+                      <ContextMenuSeparator />
+                    </>
+                  )}
                   <ContextMenuItem onClick={() => actions.onCopyPath(node.path)}>
                     <Copy />
                     {strings.copyPath}

@@ -110,6 +110,10 @@ export function FilePanel({
     onShowInFolder: (repoId: string, path: string) => void;
     /** Batch copy for a multi-row selection; see `FileTreeActions`. */
     onCopyPaths?: (repoId: string, paths: string[]) => void;
+    onNewEntry?: (repoId: string, parentDir: string, kind: "file" | "directory") => void;
+    onRenameEntry?: (repoId: string, path: string) => void;
+    onDeleteEntry?: (repoId: string, path: string, isDir: boolean) => void;
+    onMoveEntry?: (repoId: string, path: string, targetDir: string) => void;
   };
   onOpen: (repoId: string, path: string, options?: FileOpenOptions) => void;
   strings: ExplorerStrings;
@@ -264,6 +268,18 @@ export function FilePanel({
                       onShowInFolder: (path) => actions.onShowInFolder(repo.id, path),
                       onCopyPaths: actions.onCopyPaths
                         ? (paths) => actions.onCopyPaths?.(repo.id, paths)
+                        : undefined,
+                      onNewEntry: actions.onNewEntry
+                        ? (parentDir, kind) => actions.onNewEntry?.(repo.id, parentDir, kind)
+                        : undefined,
+                      onRenameEntry: actions.onRenameEntry
+                        ? (path) => actions.onRenameEntry?.(repo.id, path)
+                        : undefined,
+                      onDeleteEntry: actions.onDeleteEntry
+                        ? (path, isDir) => actions.onDeleteEntry?.(repo.id, path, isDir)
+                        : undefined,
+                      onMoveEntry: actions.onMoveEntry
+                        ? (path, targetDir) => actions.onMoveEntry?.(repo.id, path, targetDir)
                         : undefined,
                     }
                   }
