@@ -274,6 +274,9 @@ export class RipgrepJsonParser {
           column,
           length,
           preview: text.slice(0, PREVIEW_LIMIT),
+          // The matched span, decoded the same way as `column`/`length`, so a
+          // replace can verify it is still looking at the same text.
+          text: buffer.subarray(start, end).toString("utf8"),
         });
       }
       if (this.matchCount >= this.limits.maxMatches) {

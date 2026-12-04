@@ -35,7 +35,10 @@ import {
   EXPLORER_BLAME_CHANNEL,
   EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
+  EXPLORER_COMMIT_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
+  EXPLORER_CREATE_ENTRY_CHANNEL,
+  EXPLORER_DELETE_ENTRY_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
   EXPLORER_FILE_PAIR_CHANNEL,
@@ -46,12 +49,16 @@ import {
   EXPLORER_READ_BYTES_CHANNEL,
   EXPLORER_READ_EXTERNAL_CHANNEL,
   EXPLORER_READ_FILE_CHANNEL,
+  EXPLORER_RENAME_ENTRY_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CANCEL_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
   EXPLORER_SEARCH_PROGRESS_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
+  EXPLORER_STAGE_CHANNEL,
+  EXPLORER_UNSTAGE_CHANNEL,
+  EXPLORER_WRITE_FILE_CHANNEL,
   type ExplorerApi,
   type ExplorerBlame,
   type ExplorerBranchState,
@@ -556,6 +563,50 @@ const desktopAPI = {
       absolutePath: string,
     ): Promise<ExplorerResult<{ location: ExplorerLocation }>> =>
       ipcRenderer.invoke(EXPLORER_CLASSIFY_CHANNEL, absolutePath),
+    writeFile: (
+      target: ExplorerTarget,
+      path: string,
+      content: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ bytes: number }>> =>
+      ipcRenderer.invoke(EXPLORER_WRITE_FILE_CHANNEL, target, path, content, options),
+    createEntry: (
+      target: ExplorerTarget,
+      path: string,
+      options: ExplorerRepoOptions & { kind: "file" | "directory" },
+    ): Promise<ExplorerResult<{ path: string }>> =>
+      ipcRenderer.invoke(EXPLORER_CREATE_ENTRY_CHANNEL, target, path, options),
+    renameEntry: (
+      target: ExplorerTarget,
+      path: string,
+      nextPath: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ path: string }>> =>
+      ipcRenderer.invoke(EXPLORER_RENAME_ENTRY_CHANNEL, target, path, nextPath, options),
+    deleteEntry: (
+      target: ExplorerTarget,
+      path: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ path: string; trashed: boolean }>> =>
+      ipcRenderer.invoke(EXPLORER_DELETE_ENTRY_CHANNEL, target, path, options),
+    stage: (
+      target: ExplorerTarget,
+      paths: string[],
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ paths: string[] }>> =>
+      ipcRenderer.invoke(EXPLORER_STAGE_CHANNEL, target, paths, options),
+    unstage: (
+      target: ExplorerTarget,
+      paths: string[],
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ paths: string[] }>> =>
+      ipcRenderer.invoke(EXPLORER_UNSTAGE_CHANNEL, target, paths, options),
+    commit: (
+      target: ExplorerTarget,
+      message: string,
+      options?: ExplorerRepoOptions,
+    ): Promise<ExplorerResult<{ hash: string; summary: string }>> =>
+      ipcRenderer.invoke(EXPLORER_COMMIT_CHANNEL, target, message, options),
   } satisfies ExplorerApi,
   /**
    * Language server for this window's Go files.

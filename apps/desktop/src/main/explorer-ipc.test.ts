@@ -1,6 +1,15 @@
 // @vitest-environment node
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,9 +35,14 @@ vi.mock("electron", () => ({
   },
   // `show-in-folder` is the only channel that reaches the OS; both calls are
   // recorded rather than performed so the suite can assert which one was used.
+  // `trashItem` moves the entry for real, so a delete case exercises the actual
+  // removal instead of a mock that always "succeeds".
   shell: {
     showItemInFolder: vi.fn(),
     openPath: vi.fn(async () => ""),
+    trashItem: vi.fn(async (path: string) => {
+      rmSync(path, { recursive: true, force: true });
+    }),
   },
 }));
 
@@ -37,7 +51,10 @@ const {
   EXPLORER_BLAME_CHANNEL,
   EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
+  EXPLORER_COMMIT_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
+  EXPLORER_CREATE_ENTRY_CHANNEL,
+  EXPLORER_DELETE_ENTRY_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
   EXPLORER_FILE_PAIR_CHANNEL,
@@ -47,11 +64,15 @@ const {
   EXPLORER_READ_BYTES_CHANNEL,
   EXPLORER_READ_EXTERNAL_CHANNEL,
   EXPLORER_READ_FILE_CHANNEL,
+  EXPLORER_RENAME_ENTRY_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
   EXPLORER_SEARCH_CANCEL_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
+  EXPLORER_STAGE_CHANNEL,
+  EXPLORER_UNSTAGE_CHANNEL,
+  EXPLORER_WRITE_FILE_CHANNEL,
 } = await import("../shared/explorer-api");
 const { registerExplorerRoots, setupExplorerIpc, unregisterExplorerRoots } = await import("./explorer-ipc");
 const mockedShell = vi.mocked((await import("electron")).shell);
@@ -158,6 +179,13 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_ABSOLUTE_PATH_CHANNEL,
         EXPLORER_SHOW_IN_FOLDER_CHANNEL,
         EXPLORER_CLASSIFY_CHANNEL,
+        EXPLORER_WRITE_FILE_CHANNEL,
+        EXPLORER_CREATE_ENTRY_CHANNEL,
+        EXPLORER_RENAME_ENTRY_CHANNEL,
+        EXPLORER_DELETE_ENTRY_CHANNEL,
+        EXPLORER_STAGE_CHANNEL,
+        EXPLORER_UNSTAGE_CHANNEL,
+        EXPLORER_COMMIT_CHANNEL,
       ].sort(),
     );
   });
@@ -1143,5 +1171,222 @@ describe("explorer:absolute-path / explorer:show-in-folder", () => {
     await call(EXPLORER_SHOW_IN_FOLDER_CHANNEL, "worktree", "gone/old.ts");
     expect(mockedShell.showItemInFolder).not.toHaveBeenCalled();
     expect(mockedShell.openPath).toHaveBeenCalledWith(expect.stringContaining("gone"));
+  });
+});
+
+describe("explorer:write-file", () => {
+  it("writes inside the root and reports the byte count", async () => {
+    const result = await call<{ ok: true; bytes: number }>(
+      EXPLORER_WRITE_FILE_CHANNEL,
+      "worktree",
+      "src/written.ts",
+      "export const n = 1;\n",
+    );
+    expect(result).toMatchObject({ ok: true, bytes: 20 });
+    expect(readFileSync(join(repo, "src", "written.ts"), "utf8")).toBe("export const n = 1;\n");
+  });
+
+  it("keeps the file's CRLF instead of rewriting every line", async () => {
+    writeFileSync(join(repo, "crlf.txt"), "one\r\ntwo\r\n");
+    await call(EXPLORER_WRITE_FILE_CHANNEL, "worktree", "crlf.txt", "one\nthree\n");
+    expect(readFileSync(join(repo, "crlf.txt"), "utf8")).toBe("one\r\nthree\r\n");
+  });
+
+  it("refuses a path outside the root and a name Windows would rewrite", async () => {
+    expect(await call(EXPLORER_WRITE_FILE_CHANNEL, "worktree", "../escape.txt", "x")).toEqual(
+      expect.objectContaining({ ok: false, reason: "outside-root" }),
+    );
+    expect(await call(EXPLORER_WRITE_FILE_CHANNEL, "worktree", "a:b.txt", "x")).toEqual(
+      expect.objectContaining({ ok: false, reason: "invalid-name" }),
+    );
+    expect(await call(EXPLORER_WRITE_FILE_CHANNEL, "worktree", "a.md", 42)).toEqual(
+      expect.objectContaining({ ok: false }),
+    );
+  });
+});
+
+describe("explorer:create-entry", () => {
+  it("creates a file and a directory, refusing to clobber either", async () => {
+    expect(await call(EXPLORER_CREATE_ENTRY_CHANNEL, "worktree", "notes.md", { kind: "file" })).toEqual(
+      expect.objectContaining({ ok: true, path: "notes.md" }),
+    );
+    expect(statSync(join(repo, "notes.md")).isFile()).toBe(true);
+
+    expect(
+      await call(EXPLORER_CREATE_ENTRY_CHANNEL, "worktree", "docs-ish", { kind: "directory" }),
+    ).toEqual(expect.objectContaining({ ok: true }));
+    expect(statSync(join(repo, "docs-ish")).isDirectory()).toBe(true);
+
+    // The same name again is `exists`, not a silent overwrite.
+    writeFileSync(join(repo, "notes.md"), "keep");
+    expect(await call(EXPLORER_CREATE_ENTRY_CHANNEL, "worktree", "notes.md", { kind: "file" })).toEqual(
+      expect.objectContaining({ ok: false, reason: "exists" }),
+    );
+    expect(readFileSync(join(repo, "notes.md"), "utf8")).toBe("keep");
+  });
+
+  it("refuses an unknown kind and a missing parent", async () => {
+    expect(
+      await call(EXPLORER_CREATE_ENTRY_CHANNEL, "worktree", "x.md", { kind: "symlink" }),
+    ).toEqual(expect.objectContaining({ ok: false, reason: "invalid-name" }));
+    expect(
+      await call(EXPLORER_CREATE_ENTRY_CHANNEL, "worktree", "nope/x.md", { kind: "file" }),
+    ).toEqual(expect.objectContaining({ ok: false, reason: "not-found" }));
+  });
+});
+
+describe("explorer:rename-entry", () => {
+  it("renames inside a directory and moves across directories", async () => {
+    writeFileSync(join(repo, "src", "before.ts"), "x");
+    expect(
+      await call(EXPLORER_RENAME_ENTRY_CHANNEL, "worktree", "src/before.ts", "src/after.ts"),
+    ).toEqual(expect.objectContaining({ ok: true, path: "src/after.ts" }));
+    expect(readFileSync(join(repo, "src", "after.ts"), "utf8")).toBe("x");
+
+    expect(
+      await call(EXPLORER_RENAME_ENTRY_CHANNEL, "worktree", "src/after.ts", "moved/after.ts"),
+    ).toEqual(expect.objectContaining({ ok: true, path: "moved/after.ts" }));
+    expect(readFileSync(join(repo, "moved", "after.ts"), "utf8")).toBe("x");
+  });
+
+  it("refuses to overwrite, and refuses the destination outside the root", async () => {
+    writeFileSync(join(repo, "src", "a.ts"), "a");
+    expect(
+      await call(EXPLORER_RENAME_ENTRY_CHANNEL, "worktree", "src/a.ts", "src/app.ts"),
+    ).toEqual(expect.objectContaining({ ok: false, reason: "exists" }));
+    expect(readFileSync(join(repo, "src", "app.ts"), "utf8")).toContain("export const a");
+
+    expect(
+      await call(EXPLORER_RENAME_ENTRY_CHANNEL, "worktree", "src/a.ts", "../a.ts"),
+    ).toEqual(expect.objectContaining({ ok: false, reason: "outside-root" }));
+  });
+});
+
+describe("explorer:delete-entry", () => {
+  it("sends the entry to the OS trash and reports that it did", async () => {
+    writeFileSync(join(repo, "throwaway.md"), "bye");
+    mockedShell.trashItem.mockClear();
+
+    expect(await call(EXPLORER_DELETE_ENTRY_CHANNEL, "worktree", "throwaway.md")).toEqual(
+      expect.objectContaining({ ok: true, path: "throwaway.md", trashed: true }),
+    );
+    expect(mockedShell.trashItem).toHaveBeenCalledTimes(1);
+    expect(existsSync(join(repo, "throwaway.md"))).toBe(false);
+  });
+
+  it("falls back to a real removal and says the entry is not recoverable", async () => {
+    writeFileSync(join(repo, "no-trash.md"), "bye");
+    mockedShell.trashItem.mockRejectedValueOnce(new Error("no trash here"));
+
+    expect(await call(EXPLORER_DELETE_ENTRY_CHANNEL, "worktree", "no-trash.md")).toEqual(
+      expect.objectContaining({ ok: true, trashed: false }),
+    );
+    expect(existsSync(join(repo, "no-trash.md"))).toBe(false);
+  });
+
+  it("removes a directory recursively through the same fallback", async () => {
+    mkdirSync(join(repo, "junk-dir"));
+    writeFileSync(join(repo, "junk-dir", "inner.txt"), "x");
+    mockedShell.trashItem.mockRejectedValueOnce(new Error("no trash here"));
+
+    expect(await call(EXPLORER_DELETE_ENTRY_CHANNEL, "worktree", "junk-dir")).toEqual(
+      expect.objectContaining({ ok: true, trashed: false }),
+    );
+    expect(existsSync(join(repo, "junk-dir"))).toBe(false);
+  });
+
+  it("refuses the root itself and a path outside it", async () => {
+    expect(await call(EXPLORER_DELETE_ENTRY_CHANNEL, "worktree", ".")).toEqual(
+      expect.objectContaining({ ok: false }),
+    );
+    expect(await call(EXPLORER_DELETE_ENTRY_CHANNEL, "worktree", "../x")).toEqual(
+      expect.objectContaining({ ok: false, reason: "outside-root" }),
+    );
+  });
+
+  it("reports a missing entry as not-found when there is no trash either", async () => {
+    mockedShell.trashItem.mockRejectedValueOnce(new Error("no trash here"));
+    expect(await call(EXPLORER_DELETE_ENTRY_CHANNEL, "worktree", "ghost.md")).toEqual(
+      expect.objectContaining({ ok: false, reason: "not-found" }),
+    );
+  });
+});
+
+describe("explorer:stage / unstage / commit", () => {
+  it("stages and unstages a path without touching the working tree", async () => {
+    expect(await call(EXPLORER_STAGE_CHANNEL, "worktree", ["src/app.ts"])).toEqual(
+      expect.objectContaining({ ok: true, paths: ["src/app.ts"] }),
+    );
+    expect(git("diff", "--cached", "--name-only")).toContain("src/app.ts");
+    expect(readFileSync(join(repo, "src", "app.ts"), "utf8")).toBe("export const a = 3;\n");
+
+    expect(await call(EXPLORER_UNSTAGE_CHANNEL, "worktree", ["src/app.ts"])).toEqual(
+      expect.objectContaining({ ok: true }),
+    );
+    expect(git("diff", "--cached", "--name-only")).not.toContain("src/app.ts");
+    // Unstaged, not reverted: the edit is still on disk.
+    expect(readFileSync(join(repo, "src", "app.ts"), "utf8")).toBe("export const a = 3;\n");
+  });
+
+  it("commits only what is staged and returns the new hash", async () => {
+    await call(EXPLORER_STAGE_CHANNEL, "worktree", ["src/app.ts"]);
+    const before = git("rev-parse", "HEAD");
+    const result = await call<{ ok: true; hash: string; summary: string }>(
+      EXPLORER_COMMIT_CHANNEL,
+      "worktree",
+      "test: stage app.ts\n\nbody line",
+    );
+    expect(result.ok).toBe(true);
+    expect(result.hash).not.toBe(before);
+    expect(result.summary).toBe("test: stage app.ts");
+    // The message body survives the trip.
+    expect(git("log", "-1", "--format=%B")).toContain("body line");
+    // `untracked.md` was never staged, so it is still untracked.
+    expect(git("status", "--porcelain")).toContain("?? untracked.md");
+  });
+
+  it("refuses a commit with nothing staged", async () => {
+    await call(EXPLORER_UNSTAGE_CHANNEL, "worktree", ["src/app.ts"]);
+    expect(await call(EXPLORER_COMMIT_CHANNEL, "worktree", "nothing here")).toEqual(
+      expect.objectContaining({ ok: false, reason: "nothing-staged" }),
+    );
+  });
+
+  it("refuses an empty message and an empty selection", async () => {
+    expect(await call(EXPLORER_COMMIT_CHANNEL, "worktree", "   ")).toEqual(
+      expect.objectContaining({ ok: false, reason: "failed" }),
+    );
+    expect(await call(EXPLORER_STAGE_CHANNEL, "worktree", [])).toEqual(
+      expect.objectContaining({ ok: false, reason: "failed" }),
+    );
+    expect(await call(EXPLORER_STAGE_CHANNEL, "worktree", ["../x"])).toEqual(
+      expect.objectContaining({ ok: false, reason: "outside-root" }),
+    );
+  });
+
+  it("unstages in a repository that has no HEAD yet", async () => {
+    // `git restore --staged` needs something to restore from; a fresh repository
+    // has nothing, and the only honest equivalent there is `rm --cached`.
+    const fresh = mkdtempSync(join(tmpdir(), "explorer-fresh-"));
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main", "."], { cwd: fresh });
+      execFileSync("git", ["config", "user.email", "t@multica.invalid"], { cwd: fresh });
+      execFileSync("git", ["config", "user.name", "T"], { cwd: fresh });
+      writeFileSync(join(fresh, "new.txt"), "x");
+      execFileSync("git", ["add", "new.txt"], { cwd: fresh });
+
+      registerExplorerRoots(WEB_CONTENTS_ID, { worktree: fresh, project: fresh, branch: null });
+      expect(await call(EXPLORER_UNSTAGE_CHANNEL, "worktree", ["new.txt"])).toEqual(
+        expect.objectContaining({ ok: true }),
+      );
+      expect(existsSync(join(fresh, "new.txt"))).toBe(true);
+      const staged = execFileSync("git", ["diff", "--cached", "--name-only"], {
+        cwd: fresh,
+        encoding: "utf8",
+      });
+      expect(staged.trim()).toBe("");
+    } finally {
+      rmSync(fresh, { recursive: true, force: true });
+    }
   });
 });

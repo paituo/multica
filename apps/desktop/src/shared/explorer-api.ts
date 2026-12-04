@@ -62,6 +62,13 @@ export const EXPLORER_SEARCH_CANCEL_CHANNEL = "explorer:search-cancel";
 export const EXPLORER_ABSOLUTE_PATH_CHANNEL = "explorer:absolute-path";
 export const EXPLORER_SHOW_IN_FOLDER_CHANNEL = "explorer:show-in-folder";
 export const EXPLORER_CLASSIFY_CHANNEL = "explorer:classify";
+export const EXPLORER_WRITE_FILE_CHANNEL = "explorer:write-file";
+export const EXPLORER_CREATE_ENTRY_CHANNEL = "explorer:create-entry";
+export const EXPLORER_RENAME_ENTRY_CHANNEL = "explorer:rename-entry";
+export const EXPLORER_DELETE_ENTRY_CHANNEL = "explorer:delete-entry";
+export const EXPLORER_STAGE_CHANNEL = "explorer:stage";
+export const EXPLORER_UNSTAGE_CHANNEL = "explorer:unstage";
+export const EXPLORER_COMMIT_CHANNEL = "explorer:commit";
 /**
  * The one channel that takes an absolute path, and the only one that can read
  * outside the task directory.
@@ -98,6 +105,24 @@ export type ExplorerFailureReason =
   | "outside-root"
   | "not-found"
   | "not-a-directory"
+  /**
+   * Write-shaped channels only: the target of a create/rename already exists.
+   * Reported separately from `failed` so the renderer can say "a file with that
+   * name is already there" instead of "the operation failed".
+   */
+  | "exists"
+  /**
+   * Write-shaped channels only: the renderer proposed a name this feature
+   * refuses to create — a separator, `..`, a NUL, a Windows device name, or a
+   * trailing dot/space Windows would silently strip.
+   */
+  | "invalid-name"
+  /**
+   * `commit` only: nothing is staged, so there is nothing to commit. VS Code
+   * writes the message to the input box and stops; inventing an empty commit
+   * would be worse than saying so.
+   */
+  | "nothing-staged"
   /** `readFileBytes` only: the file is beyond the single-message size ceiling. */
   | "too-large"
   /** `search` only: the request could not be turned into a matcher. */
@@ -377,6 +402,75 @@ export type ExplorerApi = {
    * outside it is an `external` tab with a badge and no write-shaped commands.
    */
   classify: (absolutePath: string) => Promise<ExplorerResult<{ location: ExplorerLocation }>>;
+  /**
+   * Replace one file's whole text.
+   *
+   * The only write-shaped primitive: rename-symbol, replace-in-files and "apply
+   * this code action" all end up here, so there is one place that enforces the
+   * containment check, the size ceiling and the "don't mangle the newline
+   * style" rule.
+   */
+  writeFile: (
+    target: ExplorerTarget,
+    path: string,
+    content: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ bytes: number }>>;
+  /**
+   * Create one file or directory. Fails with `exists` rather than overwriting:
+   * the caller typed a name, it did not ask to clobber anything.
+   */
+  createEntry: (
+    target: ExplorerTarget,
+    path: string,
+    options: ExplorerRepoOptions & { kind: "file" | "directory" },
+  ) => Promise<ExplorerResult<{ path: string }>>;
+  /**
+   * Rename or move one entry. Used for both `F2` and drag-and-drop, because on
+   * this side of the boundary they are the same operation: a rename inside one
+   * directory and a move across two differ only in which side of `nextPath`
+   * changes.
+   */
+  renameEntry: (
+    target: ExplorerTarget,
+    path: string,
+    nextPath: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ path: string }>>;
+  /**
+   * Delete one entry, through the OS trash when there is one.
+   *
+   * `trashed: false` means the platform had no trash and the entry was removed
+   * outright — reported rather than hidden, because "I can get it back" is the
+   * difference between a slip and a loss.
+   */
+  deleteEntry: (
+    target: ExplorerTarget,
+    path: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ path: string; trashed: boolean }>>;
+  /** Add paths to the index (`git add --`). Returns what actually went in. */
+  stage: (
+    target: ExplorerTarget,
+    paths: string[],
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ paths: string[] }>>;
+  /** Remove paths from the index without touching the working tree. */
+  unstage: (
+    target: ExplorerTarget,
+    paths: string[],
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ paths: string[] }>>;
+  /**
+   * Commit what is staged. Deliberately does not add anything first: "commit"
+   * in VS Code means the index, and silently staging the rest would make the
+   * change list a liar.
+   */
+  commit: (
+    target: ExplorerTarget,
+    message: string,
+    options?: ExplorerRepoOptions,
+  ) => Promise<ExplorerResult<{ hash: string; summary: string }>>;
 };
 
 /**
@@ -576,6 +670,14 @@ export type ExplorerSearchMatch = {
   length: number;
   /** The whole line, trimmed only at its ends. */
   preview: string;
+  /**
+   * The matched text itself.
+   *
+   * Replace needs it: before overwriting a file the caller re-reads the file and
+   * checks that the text at `column` still *is* this string. Without that check
+   * a result list a few seconds old would quietly replace the wrong span.
+   */
+  text?: string;
 };
 
 export type ExplorerSearchFile = {

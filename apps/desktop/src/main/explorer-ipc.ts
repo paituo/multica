@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import {
@@ -7,7 +7,10 @@ import {
   EXPLORER_BLAME_CHANNEL,
   EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
+  EXPLORER_COMMIT_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
+  EXPLORER_CREATE_ENTRY_CHANNEL,
+  EXPLORER_DELETE_ENTRY_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
   EXPLORER_FILE_PAIR_AT_CHANNEL,
   EXPLORER_FILE_PAIR_CHANNEL,
@@ -17,12 +20,16 @@ import {
   EXPLORER_READ_BYTES_CHANNEL,
   EXPLORER_READ_EXTERNAL_CHANNEL,
   EXPLORER_READ_FILE_CHANNEL,
+  EXPLORER_RENAME_ENTRY_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CANCEL_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
   EXPLORER_SEARCH_PROGRESS_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
+  EXPLORER_STAGE_CHANNEL,
+  EXPLORER_UNSTAGE_CHANNEL,
+  EXPLORER_WRITE_FILE_CHANNEL,
   type ExplorerChangeSet,
   type ExplorerBranchState,
   type ExplorerBlame,
@@ -53,6 +60,7 @@ import {
 } from "./explorer-git-parse";
 import { parseBlamePorcelain } from "./blame-parse";
 import { existingDirectory, failure, resolveInside } from "./explorer-paths";
+import { createEntry, normaliseNewPath, renameEntry, writeTextFile } from "./explorer-write";
 import { classifyExternal, discoverGoRoots, readExternalFile } from "./explorer-external";
 import {
   buildRipgrepArgs,
@@ -70,7 +78,11 @@ import {
  * never supplies an absolute path, so it cannot reach outside the task it was
  * opened for even though the renderer itself runs with `webSecurity: false`.
  *
- * Read-only by construction: there is no write, rename, or delete channel here.
+ * Read-mostly by construction: the read channels cannot write, and every
+ * write-shaped channel (`write-file`, `create-entry`, `rename-entry`,
+ * `delete-entry`, `stage`, `unstage`, `commit`) resolves the window's own root
+ * first and refuses an absolute path from the renderer. There is exactly one
+ * place that decides "inside the task directory", and it is `resolveInside`.
  */
 
 export type ExplorerRoots = {
@@ -1025,6 +1037,9 @@ async function searchInRoot(
               column: hit.index + 1,
               length: hit[0].length,
               preview: line.slice(0, 400),
+              // Carried so `replace` can prove the span it is about to
+              // overwrite still holds what the search found.
+              text: hit[0],
             });
           }
           // A zero-width match (e.g. `^` under the regex switch) would loop
@@ -2098,4 +2113,274 @@ export function setupExplorerIpc(): void {
       return ok({ absolutePath: inside });
     },
   );
+
+  // --- write-shaped channels ---------------------------------------------
+  //
+  // Everything below changes something on disk. They share one shape: resolve
+  // the window's root, clean the renderer's relative path, run `resolveInside`
+  // (the containment guarantee), then hand the absolute path to
+  // `explorer-write.ts`. None of them accepts an absolute path from the
+  // renderer, so a renderer cannot reach a directory the window was not opened
+  // on even though it runs with `webSecurity: false`.
+
+  ipcMain.handle(
+    EXPLORER_WRITE_FILE_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      content: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ bytes: number }>> => {
+      if (typeof content !== "string") return failure("failed", "content must be a string");
+      const addressed = await resolveWriteTarget(event, target, path, options);
+      if ("ok" in addressed) return addressed;
+
+      const written = await writeTextFile(addressed.absolutePath, content);
+      if (!written.ok) return failure(written.reason, written.message);
+      return ok({ bytes: written.bytes ?? 0 });
+    },
+  );
+
+  ipcMain.handle(
+    EXPLORER_CREATE_ENTRY_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ path: string }>> => {
+      const kind = (options as { kind?: unknown } | null)?.kind;
+      if (kind !== "file" && kind !== "directory") return failure("invalid-name", "unknown kind");
+      const addressed = await resolveWriteTarget(event, target, path, options, { mustNotExist: true });
+      if ("ok" in addressed) return addressed;
+
+      const created = await createEntry(addressed.absolutePath, kind);
+      if (!created.ok) return failure(created.reason, created.message);
+      return ok({ path: addressed.relativePath });
+    },
+  );
+
+  ipcMain.handle(
+    EXPLORER_RENAME_ENTRY_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      nextPath: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ path: string }>> => {
+      const from = await resolveWriteTarget(event, target, path, options);
+      if ("ok" in from) return from;
+      const to = await resolveWriteTarget(event, target, nextPath, options);
+      if ("ok" in to) return to;
+
+      const moved = await renameEntry(from.absolutePath, to.absolutePath);
+      if (!moved.ok) return failure(moved.reason, moved.message);
+      return ok({ path: to.relativePath });
+    },
+  );
+
+  /**
+   * Delete one entry, through the OS trash.
+   *
+   * `shell.trashItem` rather than `rm`: a mis-click in a file tree must be
+   * recoverable from Explorer/Finder, the same way VS Code's delete is. When the
+   * platform has no trash (a bare Linux session without a desktop) the entry is
+   * removed outright and `trashed: false` says so, instead of pretending.
+   */
+  ipcMain.handle(
+    EXPLORER_DELETE_ENTRY_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      path: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ path: string; trashed: boolean }>> => {
+      const addressed = await resolveWriteTarget(event, target, path, options);
+      if ("ok" in addressed) return addressed;
+      // The root itself is not deletable: the window was opened on it.
+      if (addressed.relativePath.length === 0) return failure("outside-root");
+
+      try {
+        await shell.trashItem(addressed.absolutePath);
+        return ok({ path: addressed.relativePath, trashed: true });
+      } catch {
+        try {
+          const info = await stat(addressed.absolutePath);
+          if (info.isDirectory()) {
+            await rm(addressed.absolutePath, { recursive: true, force: false });
+          } else {
+            await unlink(addressed.absolutePath);
+          }
+          return ok({ path: addressed.relativePath, trashed: false });
+        } catch (error) {
+          if ((error as { code?: string }).code === "ENOENT") return failure("not-found");
+          return failure("failed", error instanceof Error ? error.message : String(error));
+        }
+      }
+    },
+  );
+
+  ipcMain.handle(
+    EXPLORER_STAGE_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      paths: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ paths: string[] }>> => {
+      const addressed = await resolveWriteBatch(event, target, paths, options);
+      if ("ok" in addressed) return addressed;
+      try {
+        await git(addressed.root, ["add", "--", ...addressed.relativePaths]);
+        return ok({ paths: addressed.relativePaths });
+      } catch (error) {
+        return failure("failed", error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  /**
+   * Unstage without touching the working tree.
+   *
+   * `git restore --staged` needs a HEAD to restore from; a repository whose
+   * first commit has not happened yet has none, and there the only honest
+   * equivalent is `rm --cached`, which unstages without changing the files.
+   */
+  ipcMain.handle(
+    EXPLORER_UNSTAGE_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      paths: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ paths: string[] }>> => {
+      const addressed = await resolveWriteBatch(event, target, paths, options);
+      if ("ok" in addressed) return addressed;
+      const hasHead = (await headCommit(addressed.root)) !== null;
+      try {
+        if (hasHead) {
+          await git(addressed.root, ["restore", "--staged", "--", ...addressed.relativePaths]);
+        } else {
+          await git(addressed.root, ["rm", "--cached", "--quiet", "--", ...addressed.relativePaths]);
+        }
+        return ok({ paths: addressed.relativePaths });
+      } catch (error) {
+        return failure("failed", error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  /**
+   * Commit what is already staged.
+   *
+   * No `git add` anywhere: "commit" means the index, and quietly sweeping the
+   * rest of the working tree in would make the change list — which is the whole
+   * point of this panel — disagree with the commit it produced.
+   */
+  ipcMain.handle(
+    EXPLORER_COMMIT_CHANNEL,
+    async (
+      event,
+      target: unknown,
+      message: unknown,
+      options: unknown,
+    ): Promise<ExplorerResult<{ hash: string; summary: string }>> => {
+      if (typeof message !== "string") return failure("failed", "message must be a string");
+      const trimmed = message.trim();
+      if (trimmed.length === 0) return failure("failed", "empty-message");
+      if (trimmed.length > MAX_COMMIT_MESSAGE) return failure("failed", "message-too-long");
+
+      const roots = await rootsForWindow(event);
+      if (!roots) return failure("no-root");
+      const resolved = await rootForTarget(roots, target, repoIdOf(options));
+      if ("ok" in resolved) return resolved;
+      const { root } = resolved;
+
+      const staged = await stagedPaths(root);
+      if (staged.length === 0) return failure("nothing-staged");
+
+      try {
+        await git(root, ["commit", "-m", trimmed]);
+        const hash = (await git(root, ["rev-parse", "HEAD"])).trim();
+        return ok({ hash, summary: trimmed.split("\n")[0] ?? trimmed });
+      } catch (error) {
+        return failure("failed", error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
 }
+
+const MAX_COMMIT_MESSAGE = 8_000;
+
+/** The paths the index holds, in git's forward-slash form. */
+async function stagedPaths(root: string): Promise<string[]> {
+  const output = await git(root, ["diff", "--cached", "--name-only", "-z"]);
+  return output.split("\0").filter((entry) => entry.length > 0);
+}
+
+/**
+ * Resolve one write target, cleaning the renderer's path first.
+ *
+ * Two checks, in this order and for different reasons: `normaliseNewPath`
+ * rejects a name the filesystem would silently rewrite (`a.`, `CON`), and
+ * `resolveInside` is the actual containment boundary. A path that is clean but
+ * climbs out is refused by the second.
+ */
+async function resolveWriteTarget(
+  event: IpcMainInvokeEvent,
+  target: unknown,
+  path: unknown,
+  options: unknown,
+  { mustNotExist = false }: { mustNotExist?: boolean } = {},
+): Promise<{ root: string; relativePath: string; absolutePath: string } | ExplorerFailure> {
+  const cleaned = normaliseNewPath(path);
+  if (cleaned === null) return failure("invalid-name");
+
+  const roots = await rootsForWindow(event);
+  if (!roots) return failure("no-root");
+  const resolved = await rootForTarget(roots, target, repoIdOf(options));
+  if ("ok" in resolved) return resolved;
+
+  const inside = await resolveInside(resolved.root, cleaned);
+  if (typeof inside !== "string") return inside;
+
+  if (mustNotExist) {
+    try {
+      await stat(inside);
+      return failure("exists");
+    } catch {
+      // Free to use.
+    }
+  }
+  return { root: resolved.root, relativePath: cleaned, absolutePath: inside };
+}
+
+/** The same for a batch of paths that a git command will act on. */
+async function resolveWriteBatch(
+  event: IpcMainInvokeEvent,
+  target: unknown,
+  paths: unknown,
+  options: unknown,
+): Promise<{ root: string; relativePaths: string[] } | ExplorerFailure> {
+  if (!Array.isArray(paths) || paths.length === 0) return failure("failed", "empty-selection");
+  if (paths.length > MAX_BATCH_PATHS) return failure("failed", "too-many-paths");
+
+  const roots = await rootsForWindow(event);
+  if (!roots) return failure("no-root");
+  const resolved = await rootForTarget(roots, target, repoIdOf(options));
+  if ("ok" in resolved) return resolved;
+
+  const relativePaths: string[] = [];
+  for (const path of paths) {
+    const cleaned = normaliseNewPath(path);
+    if (cleaned === null) return failure("invalid-name");
+    const inside = await resolveInside(resolved.root, cleaned);
+    if (typeof inside !== "string") return inside;
+    relativePaths.push(cleaned);
+  }
+  return { root: resolved.root, relativePaths };
+}
+
+const MAX_BATCH_PATHS = 500;
