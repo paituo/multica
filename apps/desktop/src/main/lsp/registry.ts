@@ -42,6 +42,16 @@ type Handle = { key: string; webContentsId: number };
 const sessions = new Map<string, Entry>();
 /** sessionId → what it points at. */
 const handles = new Map<string, Handle>();
+/**
+ * Roots whose server is being started right now.
+ *
+ * Two viewers opening Go files in the same module at the same time both find no
+ * entry yet, so without this both would spawn a `gopls` for one root; the second
+ * `sessions.set` then overwrites the first, leaving an orphan process nobody
+ * owns (and blowing past `MAX_LIVE_SESSIONS`). The loser of the race joins the
+ * winner's start instead.
+ */
+const starting = new Map<string, Promise<LspSession | StartFailure>>();
 /** `${key}\0${webContentsId}` → sessionId, so a window attaching twice reuses one handle. */
 const byWindow = new Map<string, string>();
 /** key → unsubscribe from the server's message stream. */
@@ -79,20 +89,57 @@ export async function attachSession(
   }
 
   let entry = sessions.get(key);
+  /**
+   * A server whose process has already exited must never be handed out again.
+   *
+   * The renderer's `client.stop()` sends `shutdown` + `exit`, so `gopls` is gone
+   * the moment a Go tab closes — but the registry entry survives for the 30 s
+   * grace window. Re-opening the file inside that window used to return that
+   * dead entry with `ok: true`; the new language client then waited for an
+   * `initialize` answer that could never come, timed out, and the breadcrumb
+   * read "符号服务出错" on every Go file until the grace timer fired.
+   */
+  if (entry && !entry.session.alive) {
+    teardown(key, entry);
+    entry = undefined;
+  }
+
   if (!entry) {
     // The ceiling is applied *before* starting: eviction is only allowed for an
     // unattached session, and doing it afterwards would briefly exceed it.
     await evictIfNeeded();
-    const started = await startSession(key, key);
+    let pendingStart = starting.get(key);
+    if (!pendingStart) {
+      pendingStart = startSession(key, key);
+      starting.set(key, pendingStart);
+      // Cleared on either outcome: a failed start must be retried by the next
+      // attach rather than cached forever.
+      void pendingStart.finally(() => {
+        if (starting.get(key) === pendingStart) starting.delete(key);
+      });
+    }
+    const started = await pendingStart;
     if ("ok" in started) return started;
-    entry = { session: started, attachments: new Set(), closing: null, lastUsed: Date.now() };
-    sessions.set(key, entry);
-    // One subscription per process, not per attach: every attached window gets
-    // the same frames, filtered by the handle it owns.
-    feedUnsubscribers.set(
-      key,
-      started.subscribe((message) => broadcast(key, message)),
-    );
+
+    // Another attach on this root may have won the race while we awaited.
+    entry = sessions.get(key);
+    if (!entry) {
+      entry = { session: started, attachments: new Set(), closing: null, lastUsed: Date.now() };
+      sessions.set(key, entry);
+      // One subscription per process, not per attach: every attached window gets
+      // the same frames, filtered by the handle it owns.
+      feedUnsubscribers.set(
+        key,
+        started.subscribe((message) => broadcast(key, message)),
+      );
+    }
+  }
+
+  // The server can also die between the start and this line (a bad module graph
+  // kills gopls almost immediately). Reporting that as "no server" is honest;
+  // handing back a handle to a dead process is what the reader cannot act on.
+  if (!entry || !entry.session.alive) {
+    return { ok: false, reason: "failed", message: "gopls exited while attaching" };
   }
 
   if (entry.closing) {
@@ -198,6 +245,7 @@ export function shutdownAllSessions(): void {
   handles.clear();
   byWindow.clear();
   sessions.clear();
+  starting.clear();
 }
 
 /** Introspection for tests and the dev diagnostics line. */

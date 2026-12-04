@@ -110,6 +110,42 @@ describe("attachSession", () => {
     expect(sessionForHandle(2, attached.sessionId)).toBeNull();
     expect(sessionForHandle(1, attached.sessionId)).not.toBeNull();
   });
+
+  it("restarts the server when its process died inside the grace window", async () => {
+    const first = await attachSession(1, "/repo/task-a");
+    if (!first.ok) throw new Error("attach failed");
+    detachSession(1, first.sessionId);
+
+    // The renderer's `client.stop()` already made gopls exit, but the entry is
+    // still inside its 30 s grace window. Handing that dead session back made
+    // the next client wait forever for `initialize`, which the window reported
+    // as "符号服务出错" on every Go file.
+    const dead = fake.started[0];
+    if (!dead) throw new Error("no session started");
+    dead.alive = false;
+
+    const again = await attachSession(1, "/repo/task-a");
+    if (!again.ok) throw new Error("attach failed");
+
+    expect(again.sessionId).not.toBe(first.sessionId);
+    expect(fake.started).toHaveLength(2);
+    expect(again.server).toBe("gopls (test)");
+  });
+
+  it("starts one server when two windows attach the same root at once", async () => {
+    const [one, two] = await Promise.all([
+      attachSession(1, "/repo/task-a"),
+      attachSession(2, "/repo/task-a"),
+    ]);
+
+    expect(one.ok && two.ok).toBe(true);
+    // Both found no entry; without the in-flight registry they would each spawn
+    // a gopls and one of them would become an orphan process.
+    expect(fake.started).toHaveLength(1);
+    expect(sessionSnapshot()).toEqual([
+      { key: "/repo/task-a", attachments: 2, alive: true },
+    ]);
+  });
 });
 
 describe("detach", () => {

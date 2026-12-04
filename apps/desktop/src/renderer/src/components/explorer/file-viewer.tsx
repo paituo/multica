@@ -390,6 +390,13 @@ export function FileViewer({
   /** Why it is unavailable, so the breadcrumb row can say it instead of nothing. */
   const [lspReason, setLspReason] = useState<LspFailureReason | null>(null);
   /**
+   * The server's own words when the failure was not one of the two the UI has a
+   * dedicated message for. "符号服务出错" alone left the reader (and the person
+   * they reported it to) with nothing to act on: a crashed server, a timed-out
+   * handshake and a bad module graph all read identically.
+   */
+  const [lspDetail, setLspDetail] = useState<string | null>(null);
+  /**
    * The live connection, held in state rather than read from the module-level
    * `activeConnection()`: the symbol request and the F12 action both have to
    * re-run when a server arrives, and a module variable triggers no render.
@@ -423,11 +430,13 @@ export function FileViewer({
         held = result.connection;
         setConnection(result.connection);
         setLspReason(null);
+        setLspDetail(null);
         setLspState("ready");
         return;
       }
       setConnection(null);
       setLspReason(result.reason);
+      setLspDetail(result.message ?? null);
       setLspState("unavailable");
     });
     return () => {
@@ -810,7 +819,11 @@ export function FileViewer({
       : null;
 
   /** LSP unavailability first, then "this is only a text scan". */
-  const breadcrumbHint = lspHint ?? scanHint;
+  const breadcrumbHint = lspHint
+    ? lspDetail
+      ? `${lspHint}（${lspDetail.length > 120 ? `${lspDetail.slice(0, 120)}…` : lspDetail}）`
+      : lspHint
+    : scanHint;
 
   // Images, PDFs and media own their whole tab: no source to show, and Monaco's
   // toolbar (font size, wrap) means nothing to them.
