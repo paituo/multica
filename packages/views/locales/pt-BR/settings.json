@@ -402,7 +402,7 @@
     "send_error": "Enviar só pode usar Enter ou Cmd/Ctrl+Enter.",
     "unsafe_error": "Esta tecla interferiria na digitação ou na navegação básica por teclado.",
     "unrecognized_error": "Não é possível registrar esta combinação de teclas. Tente outra.",
-    "send_enter_hint": "Shift+Enter insere um parágrafo, continua uma lista ou adiciona uma quebra de linha em um bloco de código.",
+    "send_enter_hint": "Shift+Enter ou Ctrl+Enter (⌘+Enter no macOS) insere um parágrafo, continua uma lista ou adiciona uma quebra de linha em um bloco de código.",
     "categories": {
       "general": "Geral",
       "issue": "Tarefa",
