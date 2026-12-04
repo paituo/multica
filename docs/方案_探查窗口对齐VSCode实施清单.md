@@ -10,15 +10,15 @@
 - **参照物**：VS Code 1.9x 的默认键位与默认设置（不启用扩展）。凡与 VS Code 默认值不同者，必须在条目里写明"为什么故意不同"。
 - **窗口定位**：这是"任务查看器"，不是通用 IDE。写入类能力（改文件、切分支、stage、安装扩展）一律单列为"需裁决"，不随实现一起落地。
 - **不在范围**：调试器、终端、任务运行、扩展宿主、多根工作区管理、Remote/容器。
-- **当前进行中工作**：`docs/方案_Git三类提交视图.md` 的实现（`changes-panel.tsx`、`commit-graph.tsx`、`commit-list.tsx`、`branch-sections.tsx`、`explorer-git-parse.ts`、`explorer-ipc.ts` 的 git 段）工作树未提交。
-  为避免互相覆盖，**P-05 / P-06 与所有 Git 数据层改动先挂起**，等那批工作落盘并提交后再做；本轮不碰这些文件。
+- **写入类能力的裁决结论（2026-12-04，全部放行）**：G-21（重命名符号/代码操作）、G-23（搜索替换）、G-29 ~ G-32（新建/重命名/删除/拖拽）、G-39（stage/unstage/提交）**全部实施**，但每条都按"先确认、可撤销"落地：删除走系统回收站、替换先出计划再写、重命名/新建先校验目标路径、stage/commit 必须在输入框里显式提交。判据：**任何一次写入都必须由读者先看到"将要改什么"，再按一次按钮**。
+- **当前进行中工作**：无。`docs/方案_Git三类提交视图.md` 的实现（`changes-panel.tsx`、`commit-graph.tsx`、`commit-list.tsx`、`branch-sections.tsx`、`explorer-git-parse.ts`、`explorer-ipc.ts` 的 git 段）已随 B7 ~ B18 落盘并提交，P-05/P-06 的"挂起"前提已消失。
 
 ## 1. 总览
 
 | 组 | 含义 | 条数 | 本轮目标 |
 |---|---|---|---|
-| P | 既有实现缺陷 | 11 | 必修 8 条全部修完；P-05/P-06 因并发工作挂起 |
-| G | 缺失的查看侧能力 | 39 | 按 L0→L5 分层，本轮完成 L1（编辑器渲染/导航） |
+| P | 既有实现缺陷 | 11 | 必修 8 条全部修完；P-05/P-06 已随 B7 落盘（本节状态已更正） |
+| G | 缺失的查看侧能力 | 39 | 39 条全部落地；写入类 9 条按"先确认、可撤销"实现 |
 | 合计 | | 50 | |
 
 分层与顺序（改过一次，理由见 `日志_2026-12-04.md` 第二轮）：**L0 修缺陷 → L1 编辑器渲染与标签 → L3 诊断与语义 → L4 搜索 → L2 树增强 → L5 Git 深化**。
@@ -61,21 +61,21 @@
 - 修法：目标在编辑器宿主内（`hostRef.current.contains(target)`）时放行；仍然拦截工具栏里真实的输入框。
 - 验收：鼠标点进差异正文后按 F7 → 跳到下一处变更；在工具栏输入框里按 F7 → 不跳（不抢输入）。
 
-### P-05 暂存区（Staged）差异实际是 HEAD↔工作区（必修，**挂起**）
+### P-05 暂存区（Staged）差异实际是 HEAD↔工作区（必修，**已完成**）
 
 - 位置：`main/explorer-ipc.ts` `EXPLORER_FILE_PAIR_CHANNEL`：worktree 目标硬编码 `base = "HEAD"`，modified 侧一律读磁盘。
 - 现象：同一个文件同时有"已暂存"和"未暂存"改动时，Staged 组与 Changes 组看到的是同一份 diff，暂存区内容被完全忽略。
 - 修法：`filePair` 增加 `side: "index" | "worktree"`；index 侧 modified 取 `:<path>`（`git cat-file`/`git show :0:<path>`），base 取 `HEAD`。
 - 验收：`git add` 一个文件后再改一行 → Staged 组显示到暂存那一版为止，Changes 组只显示暂存之后的新改动；两组相加等于"HEAD→工作区"。
-- 挂起原因：`explorer-ipc.ts` 正被 Git 三类提交视图的实现占用，改动会冲突。
+- **落盘状态**：已随 B7 提交（`fb4f37855`）落地——`git show fb4f37855` 可核对 `side` 参数与 `indexStatus`/`worktreeStatus` 的拆分；`diff-target.test.ts` 7 例覆盖"暂存区/工作区分开取数"。本节原先的"挂起"是并发工作的临时标记，未及时回填。
 
-### P-06 Git 失败被 `.catch(() => "")` 吞成"没有改动"（必修，**挂起**）
+### P-06 Git 失败被 `.catch(() => "")` 吞成"没有改动"（必修，**已完成**）
 
 - 位置：`collectWorktreeChanges` / `collectBranchChanges` 中的 `git diff --numstat` / `--name-status`。
 - 现象：git 报错（索引锁、对象损坏、pathspec 异常）时退化成空字符串，UI 呈现为"这个仓库没有改动"，与真实状态相反；行数统计也会静默变成 `—`。
 - 修法：失败向上抛，由 handler 转成 `failure("failed", stderr)`；确实可降级的字段单独标注 `partial: true`。
 - 验收：临时把索引文件设为不可读（或对一个损坏仓库）→ 变更面板显示错误原因，而不是空列表。
-- 挂起原因：同 P-05。
+- **落盘状态**：同 P-05，随 B7（`fb4f37855`）落地。前端侧的对应证据在 `change-list.tsx` 的错误分支：`no-git` → 「未安装 git」，其余取 `stderr` 首行，不再渲染成空列表。
 
 ### P-07 符号跳转开出的标签掉出仓库上下文（必修）
 
@@ -154,7 +154,7 @@
 | G-18 | 语义高亮 | `semanticTokens` | 只有 monarch 语法色（`"semanticHighlighting.enabled"` 未开） | Go 文件里参数/局部变量/函数名按语义分类着色，且与语法色不冲突 | 已完成代码开关，观感待人工核对 f033ee0b5 |
 | G-19 | 悬停提示 | LSP `hover` | 选项未显式打开 | 悬停标识符 300ms 弹出类型/文档 | 已完成代码开关，观感待人工核对 f033ee0b5 |
 | G-20 | 内联提示 | `inlayHints`（Go 变量类型/参数名） | 显式 `off` | Go 文件里 `:=` 右侧显示推断类型 | 已完成代码开关，观感待人工核对 f033ee0b5 |
-| G-21 | 重命名符号 / 代码操作 | `F2` / `Ctrl+.` | 无 | **需裁决**：属于写操作 | 需裁决 |
+| G-21 | 重命名符号 / 代码操作 | `F2` / `Ctrl+.` | 已做（B16）：`F2` 先 `textDocument/prepareRename` 再开对话框（占位符预填旧名），确认后 `textDocument/rename` → 逐文件读改写；`Ctrl+.` 拉 `textDocument/codeAction` 列表 | 光标在符号上按 `F2` 改名，全仓库引用同步改；`Ctrl+.` 列出可用操作并可应用 | 已完成 |
 
 > G-18 ~ G-20 的"代码开关"指：语言客户端（`MonacoLanguageClient extends BaseLanguageClient`，源码可查）在 gopls 报告能力后自己注册 hover / inlayHint / semanticTokens provider，但 Monaco 只有在编辑器/主题开关打开时才**绘制**它们——`inlayHints.enabled` 之前被钉成 `"off"`，`"semanticHighlighting.enabled"` 停在默认的 `configuredByTheme`，而两个 `IStandaloneThemeData` 主题结构里根本没有 `semanticHighlighting` 字段。三处开关已改，渲染效果需在带 gopls 的机器上按验收标准点一遍（本机无法在测试环境起 gopls，故留"观感待人工核对"）。
 
@@ -163,7 +163,7 @@
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
 |---|---|---|---|---|---|
 | G-22 | ripgrep 后端 | 搜索走 ripgrep | `main/ripgrep.ts`：`rg --json` 后解析 NDJSON；无 `rg` 时回退原 JS 扫描器，`engine` 字段回报实际后端 | 1 万文件仓库关键字搜索 < 300ms 返回首批；`.gitignore` 语义与 `rg` 一致；主进程不因大仓库卡住 | 已完成 |
-| G-23 | 搜索结果替换 | `Ctrl+Shift+H` 替换预览→应用 | 无（明确不做） | **需裁决**：写操作，需确认/预览/撤销链路 | 需裁决 |
+| G-23 | 搜索结果替换 | `Ctrl+Shift+H` 替换预览→应用 | 已做（B17）：替换框折在箭头后，点「全部替换」**先算计划**（逐文件重读、逐条核对命中位置仍是原文），面板列出每文件改几处、改哪几行（旧行划掉、新行在下），确认后才写 | 替换前能看到将改哪些行，确认后一次写完，磁盘上已变的文件被跳过并计数 | 已完成 |
 | G-24 | 搜索历史 | 输入框下拉最近查询 | `search-history.ts`：最近 10 条、去重（忽略大小写）、localStorage 持久化、↑↓ 选择 | 聚焦输入框显示最近 10 条，可键盘选择 | 已完成 |
 | G-25 | 搜索范围 | 当前文件 / 选中内容 / 工作区 | 编辑器内 `Ctrl+F` 走 Monaco find（本文件）；侧栏新增「工作区 / 仅当前文件」开关，经 `options.files` 下传 | `Ctrl+F` 在编辑器内是本文件；侧栏提供"仅选中项"开关 | 已完成 |
 | G-26 | 搜索进度与取消 | 结果流式出现、可取消 | `explorer:search-progress` 每 120ms 推批量命中 + 计数 + 耗时；`explorer:search-cancel` 按 requestId 杀子进程并保留已得结果 | 搜索中显示已扫描文件数与耗时；点取消立刻停止 | 已完成 |
@@ -182,10 +182,10 @@
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
 |---|---|---|---|---|---|
 | G-28 | 多选 | `Ctrl`/`Shift` 多选 | 已做（B12）：`Ctrl`/`Cmd` 点加选/减选、`Shift` 连选、右键「复制选中的路径 (N)」输出多行，按**显示顺序**而非点击顺序 | 选中多行后右键"复制路径"输出多行；Shift 连选 | 已完成 |
-| G-29 | 树内新建文件/文件夹 | 资源管理器工具栏 | 无 | **需裁决**：写操作 | 需裁决 |
-| G-30 | 重命名 | `F2` | 无 | **需裁决**：写操作 | 需裁决 |
-| G-31 | 删除 | `Delete`（进回收站） | 无 | **需裁决**：写操作 | 需裁决 |
-| G-32 | 拖拽移动 | 默认开 | 无 | **需裁决**：写操作 | 需裁决 |
+| G-29 | 树内新建文件/文件夹 | 资源管理器工具栏 | 已做（B14/B15）：工具栏与**文件夹行的右键菜单**（后者才是"建到这个文件夹里"的唯一入口）打开单行对话框，`Enter` 确认 / `Esc` 取消，失败不关框且保留输入 | 在任意文件夹下新建文件/文件夹；重名报"已存在"而不是"操作失败" | 已完成 |
+| G-30 | 重命名 | `F2` | 已做（B14/B15）：先 `stat` 目标再 rename（否则 Windows 上报 `EPERM`，会显示成"操作失败"），对话框只选中主干名（`a.ts`→`b.ts` 不用重打扩展名） | `F2` 改名；改成已存在的名字时提示重名 | 已完成 |
+| G-31 | 删除 | `Delete`（进回收站） | 已做（B14/B15）：走 `shell.trashItem`，二次确认；平台无回收站时真删并回报 `trashed: false` | 删除后可在线回收站恢复；根目录与越界路径拒绝 | 已完成 |
+| G-32 | 拖拽移动 | 默认开 | 已做（B15）：仅文件夹行接住 drop，同目录/自己/自己的子目录三种落点一律拒绝；**先判合法再 `preventDefault`** | 拖文件到文件夹即移动；拖到自己的子目录不产生任何动作 | 已完成 |
 | G-33 | 排序方式 | 名称/类型/修改时间 + 文件夹优先 | 已做（B12）：名称/类型两态，工具栏切换，`localStorage` 持久化（`multica_explorer_file_sort`），文件夹恒优先 | 右键或工具栏切换排序，选择持久化 | 已完成 |
 | G-34 | 文件图标 | Seti 图标主题 | 已做（B12）：按扩展名分 14 类图标 + 标志性文件名（`package.json`/`go.mod`/`Dockerfile`/各类 lock），颜色区分；git 状态色只落在文件名与字母上 | 按扩展名显示不同图标与颜色 | 已完成 |
 
@@ -197,15 +197,25 @@
 
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
 |---|---|---|---|---|---|
-| G-35 | 三类提交视图 | 未提交 / 未推送 / 已推送 | 进行中（另一批工作） | 三段互斥且并集等于"相对上游的全部提交"；空段不显示 | 进行中 |
+| G-35 | 三类提交视图 | 未提交 / 未推送 / 已推送 | 已做（B7/B13）：`branch-sections.tsx` 按 `branchState` 三段渲染，空段不显示；提交详情与经过由 `commit-graph.tsx` 补 | 三段互斥且并集等于"相对上游的全部提交"；空段不显示 | 已完成 |
 | G-36 | 行内 blame | `gitlens` 式，或 `Toggle Blame` | 已做（B13）：每行尾 `作者 · 相对时间 · 摘要`，悬停给 `作者, 绝对时间 / 完整摘要 / 提交号`；工具栏一键开关（**默认关**），`git blame --line-porcelain` 一条命令一个文件 | 每行尾显示 `作者 · 相对时间 · 摘要`，悬停显示提交详情；可一键关闭 | 已完成 |
 | G-37 | 提交详情 | 提交节点展开 | 已做（B13）：展开提交后文件列表上方给出作者 / 日期 / 父提交 / 文件数 / ±行数 | 选中提交显示作者/日期/父提交/文件数/±行数 | 已完成 |
 | G-38 | 冲突标记与合并视图 | 冲突文件三栏 | 已做（B13）：分组原在 B7 已落盘但只显示 `U`（绿色，等同"新增"）；本批把冲突提为一等状态，`!` 红色标记，文件树与变更列表一致 | 冲突文件在变更列表有独立分组与 `!` 标记 | 已完成 |
-| G-39 | stage / unstage / 提交 | SCM 输入框 | 无 | **需裁决**：写操作 | 需裁决 |
+| G-39 | stage / unstage / 提交 | SCM 输入框 | 已做（B18）：每行勾选框（勾选是请求、按钮才是写）、分组头「全部暂存 / 全部取消暂存」、列表上方提交框（`Ctrl+Enter` 提交，单 `Enter` 换行）；**提交只提交索引，绝不先 `git add`** | 勾选后点「暂存」只动勾中的路径；填写信息后提交，未暂存的改动不会被顺手带进去 | 已完成 |
 
 > **G-36 的选型与两处如实说明**：VS Code 本体**没有**行内 blame，开启它的是 GitLens 扩展，所以这一项是"对齐 gitlens 默认观感"，不是"对齐 VS Code 默认值"。① 注释放在**行尾**（Monaco `after` 装饰）而不是左侧 gutter：gutter 会永久占一列宽度，而 99% 的文件里这个开关是关的。② **每行一个装饰，不按提交合并**：合并能省一半装饰数，但只在每段最后一行显示注释——多数行看起来就像没人写过，正好与开关的用途相反；真正需要设上限的是数据（`BLAME_MAX_LINES = 5000`），不是渲染。③ 外部文件（`$GOROOT`/`$GOMODCACHE`）不显示开关：它们不属本仓库，问了只会每次符号跳转都拿到一次失败。
 
 > **G-36 失败时的降级**：`git blame` 不吞错误（没有 `.catch(() => "")`）——吞了会渲染成"一个注释都没有"，读起来像功能坏了。失败时开关禁用并显示「无法读取作者信息」。工作树里有未提交修改时，git 把该行归给工作副本（提交号不是真实提交），注释照常返回，这一点由 `explorer-ipc.test.ts` 的两个用例分别锁定（干净文件交叉核对 `git log --follow`、脏文件只断言"有答案"）。
+
+> **写入类 9 条的公共口径（B14 ~ B18）**：
+> 1. **根属于窗口，渲染层永不递绝对路径。** 渲染层只给"仓库内相对路径"，`normaliseNewPath`（名字质量）→ `resolveInside`（越界边界）→ 绝对路径才交给 `explorer-write.ts`。`..` **不在** `normaliseNewPath` 里拒绝，交给 `resolveInside` 报 `outside-root`——否则"你走出了任务目录"会被报成"你的文件名不对"。
+> 2. **三类 Windows 名字陷阱在入口就拒**：`CON`/`NUL`/`COM1` 在每个目录都是设备；结尾的点或空格被 Win32 静默剥掉（`mkdir("a.")` 成功但 `a.` 不在）；`C:notes.txt` 是**备用数据流**（写了但在资源管理器里看不见）。三者共同点是"写了但读者找不到"，比报错更坏。
+> 3. **一个文件一个 `writeFile`**：重命名符号、搜索替换、代码操作最终都汇到同一处，安全边界只有一份；换行风格在写入层统一保留（`withPreservedEol` 只在原文件纯 CRLF 且新文本纯 LF 时转换，混合风格一律不动——否则 `core.autocrlf=true` 下一次提交触碰全部行）。
+> 4. **删除走系统回收站**（`shell.trashItem`），平台无回收站时真删并回报 `trashed: false`。"我能拿回来"是手滑与丢失的区别。
+> 5. **批量替换先算计划**：逐文件重读、逐条核对记录里的 `text` 是否仍在原列号上，不在就整文件跳过并计数；计数用整篇文本重跑而非记录条数（每文件只留 20 条）。字面量模式下 `$` 转义，保证读者打的 `$` 还是 `$`。
+> 6. **`commit` 只提交索引**，绝不先 `git add`；`unstage` 用 `git restore --staged`，无 HEAD 的仓库只能用 `rm --cached`。
+> 7. **不做 `workspace/applyEdit`**：查看器是只读模型，Monaco `RenameProvider` 会把编辑应用到一个下次刷新就丢失的模型上。改法：请求走 client、答案写磁盘、窗口刷新。创建/改名/删除类文件操作（`documentChanges` 里的 `kind`）不实现，如实报告而不是假装支持。
+> 8. **测试只用临时目录与临时仓库**，不碰用户工作区真实文件；写盘路径的测试全部真跑 `fs` 与真跑 `git`，不 mock 掉被测行为。
 
 ---
 
@@ -226,6 +236,11 @@
 | B11 | G-22 G-24 ~ G-27 | `feat(explorer): 搜索走 ripgrep，支持流式进度、取消、历史、范围与排序` | typecheck 双端 + explorer/stores/ripgrep vitest 408 例；`ripgrep.test.ts` 23 例（含 1 例真跑 `rg`）、`search-history.test.ts` 13 例、`search-results.test.ts` 14 例、面板 14 例、`explorer-ipc.test.ts` 72 例 |
 | B12 | G-28 G-33 G-34 | `feat(explorer): 文件树多选复制、排序切换与按扩展名的图标` | typecheck 双端 + eslint + explorer/stores vitest 445 例；`file-sort.test.ts` 14 例、`file-icon.test.ts` 25 例、`file-selection.test.ts` 11 例、`explorer-interactions` 新增 8 例、窗口新增 1 例（多行复制走 `absolutePath`） |
 | B13 | G-36 G-37 G-38 | `feat(explorer): 行内 blame、提交详情与冲突标记` | typecheck 双端 + eslint + explorer/stores/main vitest 575 例；`blame-parse.test.ts` 8 例、`inline-blame.test.ts` 13 例、`explorer-ipc` 新增 4 例（两个真跑 `git blame`）、`explorer-views` 新增 8 例、`explorer-interactions` 新增 5 例、prefs 新增 1 例 |
+| B14 | 写层（G-21/G-23/G-29~G-32/G-39 的公共底座） | `feat(explorer): 写入层——改文件、新建/重命名/删除、stage/unstage/commit` | typecheck 双端 + eslint + explorer vitest 503 例；`explorer-write.test.ts` 26 例、`explorer-ipc.test.ts` 92 例（含真跑 `git add/commit`、无 HEAD 仓库 unstage） |
+| B15 | G-29 G-30 G-31 G-32 | `feat(explorer): 树内新建/重命名、删除与拖拽移动` | typecheck 双端 + eslint + explorer vitest 503 例；`entry-ops.test.ts` 17 例、`entry-prompt.test.tsx` 9 例、`explorer-interactions` 新增 8 例 |
+| B16 | G-21 | `feat(explorer): F2 重命名符号与 Ctrl+. 代码操作` | typecheck 双端 + eslint + explorer vitest 356 例；`workspace-edit.test.ts` 28 例（含 `applyWorkspaceEditToDisk` 8 例） |
+| B17 | G-23 | `feat(explorer): 搜索替换——先出计划再写盘` | typecheck 双端 + eslint + explorer vitest 388 例；`search-replace.test.ts` 26 例、`search-panel.test.tsx` 新增 6 例 |
+| B18 | G-39 | `feat(explorer): 变更列表的勾选、暂存与提交` | typecheck 双端 + eslint + explorer vitest 399 例；`change-list.test.tsx` 11 例 |
 
 > B6 里 G-08 ~ G-10 当时被列为"待办/待人工核对"（缺文案、误判 `Ctrl+G` 为 Monaco 自带），实际由 B8 补齐。
 
@@ -253,6 +268,7 @@ pnpm run typecheck:web
 | 2026-12-04 | B12 落盘：G-28、G-33、G-34 完成；补 G-33「无修改时间」与 G-28「复制口径」两处说明；下一步重排 |
 | 2026-12-04 | B13 落盘：G-36、G-37、G-38 完成；补 G-36「gitlens 而非 VS Code」「每行不合并」「失败不吞」三处说明；G 组只剩 G-21/G-23/G-29~G-32/G-39 五类需裁决项 |
 | 2026-12-04 | 提交号回填：新增「批次 → 提交号」表（B8 ~ B13），G-08 ~ G-20 逐行补齐哈希；下一步列表更新 |
+| 2026-12-04 | 裁决并落盘 B14 ~ B18：9 条写操作**全部放行**，按"先确认、可撤销"实现——G-21/G-23/G-29~G-32/G-39 完成；P-05/P-06 状态由「挂起」更正为「已完成（B7）」，原因记在 P 组正文；G-35 由「进行中」更正为「已完成（B7/B13）」。G 组 39 条至此全部落地 |
 
 ## 7. 进度看板（滚动更新）
 
@@ -270,6 +286,11 @@ pnpm run typecheck:web
 | B11 | `f541c4125` | G-22 G-24 ~ G-27 |
 | B12 | `f9d34d310` | G-28 G-33 G-34 |
 | B13 | `3c8306f09` | G-36 G-37 G-38 |
+| B14 | `3fc9ee482` | 写层（无台账条目，是 B15 ~ B18 的公共底座） |
+| B15 | `639447b88` | G-29 G-30 G-31 G-32 |
+| B16 | `df3037ee0` | G-21 |
+| B17 | `81cbbc631` | G-23 |
+| B18 | `9f17e4112` | G-39 |
 
 ### P 组
 
@@ -279,8 +300,8 @@ pnpm run typecheck:web
 | P-02 | 已完成 | `9ed4b9005` | 人工：diff 工具栏出现 `1 / N 处变更`，箭头可用 |
 | P-03 | 已完成 | `9ed4b9005` | 人工：先开二进制 diff 再开文本 diff，不再空白 |
 | P-04 | 已完成 | `9ed4b9005` | 人工：点进正文后 F7 生效；工具栏输入框内不抢键 |
-| P-05 | 挂起 | — | 依赖三分组工作落盘（`explorer-ipc.ts` 冲突） |
-| P-06 | 挂起 | — | 同上 |
+| P-05 | 已完成 | `fb4f37855` | `diff-target.test.ts` 7 例；`explorer-ipc.test.ts` 覆盖 `side: "index"` 取 `:0:<path>`；人工：暂存后再改一行，两组 diff 相加等于 HEAD→工作区 |
+| P-06 | 已完成 | `fb4f37855` | 失败转 `failure("failed", stderr)`；前端 `change-list.tsx` 错误分支显示 `stderr` 首行或「未安装 git」，不再退化成空列表 |
 | P-07 | 已完成 | `6f2083f0e` | `repository-locate.test.ts` 5 例；人工：F12 跳转后只一个标签且树选中 |
 | P-08 | 已完成 | `1f8ec4568` | `session.test.ts` 2 例（error 事件不抛、分帧/排空） |
 | P-09 | 已完成 | `ae62b1ec2` | 人工：3 个标签按一次 `Ctrl+Shift+O` 只弹 1 个 |
@@ -293,16 +314,14 @@ pnpm run typecheck:web
 |---|---|---|
 | L1 编辑器渲染 | G-01 ~ G-10 | 无 |
 | L1 标签与导航 | G-11 ~ G-16 | 无 |
-| L3 语言与诊断 | G-17 ~ G-20（G-18~G-20 观感待人工核对） | G-21 需裁决 |
-| L4 搜索 | G-22、G-24 ~ G-27 | G-23 需裁决；`rg` 内置打包待发布侧验证 |
-| L2 树与文件操作 | G-28、G-33、G-34 | G-29 ~ G-32 需裁决 |
-| L5 Git 深化 | G-35 ~ G-38 | G-39 需裁决 |
+| L3 语言与诊断 | G-17 ~ G-21（G-18~G-20 观感待人工核对） | 无 |
+| L4 搜索 | G-22 ~ G-27 | `rg` 内置打包待发布侧验证 |
+| L2 树与文件操作 | G-28 ~ G-34 | 无 |
+| L5 Git 深化 | G-35 ~ G-39 | 无 |
 
 ### 下一步（按顺序）
 
 1. 人工核对 P 组与 L1 的观感项，回填"未通过"的条目。
-2. 人工核对 G-36（行内 blame 的观感与关闭后确实不再请求）、G-37（提交详情四项字段）、G-38（冲突文件红色 `!` 且不出现在暂存区/工作区分组里）。
+2. 人工核对写入类能力的活体表现（测试只覆盖逻辑，不覆盖浏览器与桌面外壳）：G-29 ~ G-32（新建/重命名/删除进回收站/拖拽）、G-21（`F2` 改名是否真的改动全仓库引用）、G-23（替换的预览行与写盘结果一致）、G-39（提交后图与变更列表同步刷新）。
 3. 收尾全量验证（typecheck 双端 + explorer/stores/main/lsp vitest + eslint），回填所有提交号。
-4. 发布侧：把 `@vscode/ripgrep` 加为依赖并 `asarUnpack`，让打包后的应用不依赖用户机器上的 `rg`。
-5. **账本自相矛盾处**：P 组表格里 P-05 / P-06 仍写"挂起"，但执行批次 B7 已按同一批落盘（区分暂存区/工作区差异、git 失败不再伪装成"没有改动"）。待人工复核后在 P 组表格改正状态，不擅自改。
-6. 需裁决项开工前先取裁决：G-21（重命名/代码操作）、G-23（搜索替换）、G-29 ~ G-32（新建/重命名/删除/拖拽文件）、G-39（stage/commit）。
+4. 发布侧：把 `@vscode/ripgrep` 加为依赖并 `asarUnpack`，让打包后的应用不依赖用户机器上的 `rg`。**这是本台账唯一未落地项**，且属 electron-builder 配置，必须在打包环境验证，不在测试环境自证。
