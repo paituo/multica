@@ -317,3 +317,172 @@ describe("SearchPanel", () => {
     expect(await screen.findByText(strings.searchRipgrepOff)).toBeTruthy();
   });
 });
+
+describe("SearchPanel replace", () => {
+  const readFile = vi.fn();
+  const writeFile = vi.fn();
+  /** What the "disk" holds when the plan is computed. */
+  const disk = new Map<string, string>();
+
+  /** A hit that carries the matched span, which is what makes it verifiable. */
+  const located: ExplorerSearchResult = {
+    files: [
+      {
+        path: "src/app.ts",
+        totalMatches: 1,
+        matches: [
+          {
+            line: 1,
+            column: 14,
+            length: 5,
+            preview: "export const value = 1;",
+            text: "value",
+          },
+        ],
+      },
+    ],
+    scanned: 1,
+    engine: "ripgrep",
+    cancelled: false,
+    truncated: false,
+    limitHit: null,
+  };
+
+  beforeEach(() => {
+    disk.clear();
+    readFile.mockReset();
+    writeFile.mockReset();
+    readFile.mockImplementation(async (_target: string, path: string) =>
+      disk.has(path)
+        ? { ok: true, content: { kind: "text", text: disk.get(path) as string } }
+        : { ok: false, reason: "not-found" },
+    );
+    writeFile.mockImplementation(async (_target: string, path: string, text: string) => {
+      disk.set(path, text);
+      return { ok: true };
+    });
+    search.mockResolvedValue({ ok: true, ...located });
+    vi.stubGlobal("desktopAPI", {
+      explorer: {
+        search,
+        cancelSearch,
+        readFile,
+        writeFile,
+        onSearchProgress: () => () => {},
+      },
+    });
+  });
+
+  function renderWithReplace(onFilesChanged = vi.fn()) {
+    render(
+      <SearchPanel
+        target="worktree"
+        repos={[repo]}
+        pending={false}
+        error={null}
+        onOpenMatch={vi.fn()}
+        onFilesChanged={onFilesChanged}
+        strings={strings}
+      />,
+    );
+    return onFilesChanged;
+  }
+
+  /** Search, then open the replace box and type a replacement. */
+  async function typeReplacement(value: string) {
+    fireEvent.change(screen.getByLabelText(strings.search), { target: { value: "value" } });
+    await screen.findByText("src/app.ts");
+    fireEvent.click(screen.getByLabelText(strings.replaceToggle));
+    fireEvent.change(screen.getByLabelText(strings.replaceWith), { target: { value } });
+  }
+
+  function plan() {
+    fireEvent.click(document.querySelector("[data-replace-all]") as HTMLElement);
+    return waitFor(() => expect(document.querySelector("[data-replace-preview]")).toBeTruthy());
+  }
+
+  it("plans the run and writes nothing until the reader confirms", async () => {
+    disk.set("src/app.ts", "export const value = 1;\n");
+    renderWithReplace();
+
+    await typeReplacement("amount");
+    await plan();
+
+    // The prompt states the count, and the preview shows the line both ways.
+    expect(screen.getByText("Replace 1 occurrences?")).toBeTruthy();
+    expect(screen.getByText("export const value = 1;")).toBeTruthy();
+    expect(screen.getByText("export const amount = 1;")).toBeTruthy();
+    expect(writeFile).not.toHaveBeenCalled();
+  });
+
+  it("writes exactly the text it previewed, then refreshes the window", async () => {
+    disk.set("src/app.ts", "export const value = 1;\n");
+    const onFilesChanged = renderWithReplace();
+
+    await typeReplacement("amount");
+    await plan();
+    fireEvent.click(document.querySelector("[data-replace-confirm]") as HTMLElement);
+
+    await waitFor(() =>
+      expect(writeFile).toHaveBeenCalledWith("worktree", "src/app.ts", "export const amount = 1;\n", {
+        repoId: "root",
+      }),
+    );
+    expect(onFilesChanged).toHaveBeenCalled();
+    expect(await screen.findByText("Replaced 1 occurrences in 1 files")).toBeTruthy();
+  });
+
+  it("skips a file whose text moved instead of replacing the wrong span", async () => {
+    // The hit was found on `value` at column 14; the file now holds something
+    // else there. Overwriting it would edit a line the reader never saw.
+    disk.set("src/app.ts", "export const total = 1;\n");
+    const onFilesChanged = renderWithReplace();
+
+    await typeReplacement("amount");
+    await plan();
+
+    expect(screen.getByText(strings.replaceNothing)).toBeTruthy();
+    expect(screen.getByText("1 files changed on disk and were skipped")).toBeTruthy();
+    expect(document.querySelector("[data-replace-confirm]")).toBeNull();
+
+    fireEvent.click(document.querySelector("[data-replace-preview] button") as HTMLElement);
+    expect(onFilesChanged).not.toHaveBeenCalled();
+    expect(writeFile).not.toHaveBeenCalled();
+  });
+
+  it("says there is nothing to replace when the replacement matches the text", async () => {
+    disk.set("src/app.ts", "export const value = 1;\n");
+    renderWithReplace();
+
+    await typeReplacement("value");
+    await plan();
+
+    expect(screen.getByText(strings.replaceNothing)).toBeTruthy();
+  });
+
+  it("cancels without writing", async () => {
+    disk.set("src/app.ts", "export const value = 1;\n");
+    renderWithReplace();
+
+    await typeReplacement("amount");
+    await plan();
+    fireEvent.click(screen.getByText(strings.entryPromptCancel));
+
+    await waitFor(() => expect(document.querySelector("[data-replace-preview]")).toBeNull());
+    expect(writeFile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the button disabled until the pattern is usable", async () => {
+    renderWithReplace();
+    fireEvent.click(screen.getByLabelText(strings.replaceToggle));
+    const button = document.querySelector("[data-replace-all]") as HTMLButtonElement;
+    // No query yet, so there is nothing to replace.
+    expect(button.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(strings.search), { target: { value: "value" } });
+    await screen.findByText("src/app.ts");
+    await waitFor(() =>
+      expect((document.querySelector("[data-replace-all]") as HTMLButtonElement).disabled).toBe(false),
+    );
+  });
+});

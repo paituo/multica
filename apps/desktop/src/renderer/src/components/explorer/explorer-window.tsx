@@ -1072,6 +1072,7 @@ function ExplorerBody({
                         error={reposError}
                         selection={searchSelection}
                         onOpenMatch={openMatch}
+                        onFilesChanged={refreshFiles}
                         strings={strings}
                       />
                     )}

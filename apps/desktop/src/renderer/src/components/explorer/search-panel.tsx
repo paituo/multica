@@ -27,6 +27,14 @@ import {
   type SearchSortMode,
 } from "./search-results";
 import { pushSearchHistory, readSearchHistory, stepHistoryIndex, writeSearchHistory } from "./search-history";
+import {
+  planFile,
+  replaceExpression,
+  summarisePlans,
+  type ReplaceFilePlan,
+  type ReplaceOptions,
+  type ReplacePlan,
+} from "./search-replace";
 
 /**
  * The Search view: VS Code's magnifier, one-for-one where it matters.
@@ -52,9 +60,13 @@ import { pushSearchHistory, readSearchHistory, stepHistoryIndex, writeSearchHist
  *   this string anywhere in here" is still an answer.
  * - the box remembers. Terms go into a newest-first list offered on focus.
  *
- * No replace box. Replacing writes to the working tree, which is a destructive
- * edit this window deliberately does not perform — the IPC channel is read-only
- * by construction. Adding it is a separate decision, not a UI omission.
+ * Replace is here too, and it is deliberately slower than VS Code's: the run is
+ * *planned* first. Every file is re-read, every recorded hit is checked against
+ * the text that is on disk now, and the panel says how many places in how many
+ * files will change — with the changed lines — before anything is written. A
+ * result list is a snapshot, and the one thing a bulk overwrite must not do is
+ * act on a snapshot. Files whose text moved are skipped and counted; the
+ * decision itself lives in `search-replace.ts`.
  */
 
 /** One repository's section, live or final. */
@@ -91,6 +103,7 @@ export function SearchPanel({
   error,
   selection,
   onOpenMatch,
+  onFilesChanged,
   strings,
 }: {
   target: ExplorerTarget;
@@ -105,6 +118,11 @@ export function SearchPanel({
    */
   selection?: { repoId: string; path: string } | null;
   onOpenMatch: (repoId: string, path: string, line: number, column: number) => void;
+  /**
+   * Files on disk changed under the window (a replace run). The window bumps
+   * its refresh token, which re-reads the tree and every open viewer.
+   */
+  onFilesChanged?: () => void;
   strings: ExplorerStrings;
 }) {
   const [query, setQuery] = useState("");
@@ -125,6 +143,21 @@ export function SearchPanel({
   );
   /** Collapsed file groups, by `repoId:path`. Everything starts open. */
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+
+  // --- Replace ------------------------------------------------------------
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [replacement, setReplacement] = useState("");
+  /**
+   * The planned run, with the exact text to write per file. Holding the text
+   * beside the plan is the point: what gets written is what was previewed, even
+   * if the pattern or the replacement box changes while the prompt is open.
+   */
+  const [draft, setDraft] = useState<{
+    plan: ReplacePlan;
+    writes: Array<{ repoId: string; path: string; text: string }>;
+  } | null>(null);
+  const [replaceBusy, setReplaceBusy] = useState<"idle" | "planning" | "applying">("idle");
+  const [replaceNotice, setReplaceNotice] = useState<string | null>(null);
 
   const term = query.trim();
   const scoped = scope === "selection" && selection !== null;
@@ -277,6 +310,69 @@ export function SearchPanel({
   const showRepoHeaders = (repos?.length ?? 0) > 1;
   const running = state.status === "loading" || state.status === "streaming";
 
+  const replaceOptions: ReplaceOptions = { term, replacement, matchCase, wholeWord, regex };
+  const replaceUsable = term.length > 0 && replaceExpression(replaceOptions) !== null;
+
+  /**
+   * Read every file that has a hit and work out what would change.
+   *
+   * Nothing is written here. The one question this answers is "what am I about
+   * to overwrite", and it can only be answered from the disk as it is now, not
+   * from the result list.
+   */
+  const planReplace = async () => {
+    if (!replaceUsable || replaceBusy !== "idle") return;
+    setReplaceBusy("planning");
+    setReplaceNotice(null);
+    const plans: ReplaceFilePlan[] = [];
+    const writes: Array<{ repoId: string; path: string; text: string }> = [];
+    for (const section of sections) {
+      for (const file of section.files) {
+        const read = await window.desktopAPI.explorer.readFile(target, file.path, {
+          repoId: section.repoId,
+        });
+        if (!read.ok || read.content.kind !== "text") continue;
+        const { plan, next } = planFile(
+          section.repoId,
+          file.path,
+          read.content.text,
+          file.matches,
+          replaceOptions,
+        );
+        if (plan.status === "unchanged") continue;
+        plans.push(plan);
+        if (next !== null) writes.push({ repoId: section.repoId, path: file.path, text: next });
+      }
+    }
+    setDraft({ plan: summarisePlans(plans), writes });
+    setReplaceBusy("idle");
+  };
+
+  const applyReplace = async () => {
+    if (!draft || replaceBusy !== "idle") return;
+    setReplaceBusy("applying");
+    let written = 0;
+    let failed = 0;
+    for (const write of draft.writes) {
+      const saved = await window.desktopAPI.explorer.writeFile(target, write.path, write.text, {
+        repoId: write.repoId,
+      });
+      if (saved.ok) written += 1;
+      else failed += 1;
+    }
+    const parts = [
+      fillTemplate(strings.replaceDone, { count: draft.plan.totalMatches, files: written }),
+    ];
+    if (draft.plan.staleFiles > 0) {
+      parts.push(fillTemplate(strings.replaceSkipped, { count: draft.plan.staleFiles }));
+    }
+    if (failed > 0) parts.push(strings.applyEditFailed);
+    setReplaceNotice(parts.join(" · "));
+    setDraft(null);
+    setReplaceBusy("idle");
+    onFilesChanged?.();
+  };
+
   const toggleFile = (key: string) => {
     setCollapsed((previous) => {
       const next = new Set(previous);
@@ -406,6 +502,73 @@ export function SearchPanel({
           <SlidersHorizontal className="size-3.5" aria-hidden="true" />
         </button>
       </div>
+
+      {/* Replace row. Hidden behind the chevron because most searches never
+          replace anything, and one extra box above the results costs a row of
+          vertical space in a narrow sidebar. */}
+      <div className="mt-1 flex items-center gap-1 px-2">
+        <button
+          type="button"
+          onClick={() => {
+            setReplaceOpen((value) => !value);
+            setDraft(null);
+            setReplaceNotice(null);
+          }}
+          aria-expanded={replaceOpen}
+          aria-label={strings.replaceToggle}
+          title={strings.replaceToggle}
+          className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          {replaceOpen ? (
+            <ChevronDown className="size-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="size-3.5" aria-hidden="true" />
+          )}
+        </button>
+        {replaceOpen ? (
+          <>
+            <input
+              value={replacement}
+              onChange={(event) => {
+                setReplacement(event.target.value);
+                setDraft(null);
+              }}
+              placeholder={strings.replaceWith}
+              aria-label={strings.replaceWith}
+              spellCheck={false}
+              className="min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 py-1 text-[12px] outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+            />
+            <button
+              type="button"
+              onClick={() => void planReplace()}
+              disabled={!replaceUsable || replaceBusy !== "idle"}
+              title={strings.replaceAll}
+              data-replace-all=""
+              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-4 text-muted-foreground hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {replaceBusy === "planning" ? strings.searching : strings.replaceAll}
+            </button>
+          </>
+        ) : (
+          <span className="truncate text-[11px] text-muted-foreground">{strings.replaceHint}</span>
+        )}
+      </div>
+
+      {replaceNotice && (
+        <p className="px-3 py-1 text-[11px] text-muted-foreground" data-replace-notice="">
+          {replaceNotice}
+        </p>
+      )}
+
+      {draft && (
+        <ReplacePreview
+          draft={draft}
+          busy={replaceBusy}
+          onApply={() => void applyReplace()}
+          onCancel={() => setDraft(null)}
+          strings={strings}
+        />
+      )}
 
       {/* Toggle row: the three pattern switches first, exactly as VS Code
           orders them (Aa, ab, .*). */}
@@ -619,6 +782,98 @@ export function SearchPanel({
       {pending && term.length > 0 && (
         <p className="px-3 py-1 text-[10px] text-muted-foreground">{strings.loading}</p>
       )}
+    </div>
+  );
+}
+
+/**
+ * What the replace run would do, before it does it.
+ *
+ * A confirmation dialog would hide the one thing worth reading. So the plan is
+ * an inline panel: the counts, and for each file the first few lines it would
+ * change, shown as `before` over `after`. Cancelling costs one click and
+ * nothing else.
+ */
+function ReplacePreview({
+  draft,
+  busy,
+  onApply,
+  onCancel,
+  strings,
+}: {
+  draft: { plan: ReplacePlan; writes: Array<{ repoId: string; path: string; text: string }> };
+  busy: "idle" | "planning" | "applying";
+  onApply: () => void;
+  onCancel: () => void;
+  strings: ExplorerStrings;
+}) {
+  const { plan } = draft;
+  const nothing = plan.totalFiles === 0;
+  return (
+    <div
+      className="mx-2 mt-1 rounded-md border border-border bg-surface-raised px-2 py-1.5 text-[11px]"
+      data-replace-preview=""
+    >
+      <p className="text-foreground/90">
+        {nothing
+          ? strings.replaceNothing
+          : fillTemplate(strings.replaceConfirm, { count: plan.totalMatches })}
+      </p>
+      {plan.staleFiles > 0 && (
+        <p className="mt-0.5 text-muted-foreground">
+          {fillTemplate(strings.replaceSkipped, { count: plan.staleFiles })}
+        </p>
+      )}
+      <div className="mt-1 max-h-40 overflow-auto">
+        {plan.files.map((file) => (
+          <div key={`${file.repoId}:${file.path}`} className="mt-1 first:mt-0">
+            <p className="truncate text-muted-foreground" title={file.path}>
+              {file.path}
+              {file.status === "apply" && (
+                <span className="ml-1 tabular-nums">· {file.count}</span>
+              )}
+              {file.status === "stale" && (
+                <span className="ml-1 text-amber-600 dark:text-amber-400">
+                  · {strings.replaceStale}
+                </span>
+              )}
+            </p>
+            {file.lines.map((line) => (
+              <div key={line.line} className="pl-2">
+                <p className="truncate text-muted-foreground line-through" title={line.before}>
+                  {line.before.trim()}
+                </p>
+                <p className="truncate text-foreground/90" title={line.after}>
+                  {line.after.trim()}
+                </p>
+              </div>
+            ))}
+          </div>
+        ))}
+        {plan.previewTruncated && (
+          <p className="mt-1 text-muted-foreground">{strings.replaceMoreFiles}</p>
+        )}
+      </div>
+      <div className="mt-1.5 flex items-center gap-1">
+        {!nothing && (
+          <button
+            type="button"
+            onClick={onApply}
+            disabled={busy !== "idle"}
+            data-replace-confirm=""
+            className="rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+          >
+            {busy === "applying" ? strings.searching : strings.replaceAll}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          {strings.entryPromptCancel}
+        </button>
+      </div>
     </div>
   );
 }
