@@ -169,7 +169,9 @@
 | G-26 | 搜索进度与取消 | 结果流式出现、可取消 | `explorer:search-progress` 每 120ms 推批量命中 + 计数 + 耗时；`explorer:search-cancel` 按 requestId 杀子进程并保留已得结果 | 搜索中显示已扫描文件数与耗时；点取消立刻停止 | 已完成 |
 | G-27 | 结果排序/分组 | 按文件分组、可按名称/计数排序 | 按文件分组不变；工具栏「按文件路径 / 按匹配数」切换，匹配数相同时按路径稳定排序 | 可切换"按匹配数降序" | 已完成 |
 
-> **G-22 落地方式与遗留**：二进制解析顺序为 `MULTICA_RG_PATH` → `@vscode/ripgrep`（动态探测，非硬依赖）→ PATH 上的 `rg`；都没有则回退内置扫描器，结果里 `engine: "node"`，面板底部直接写「未找到 ripgrep，已回退到内置扫描器」。**打包内置 `rg`（依赖 + `asarUnpack`）不在本批范围**，属发布配置改动，需在 electron-builder 侧验证，已列入「下一步」。
+> **G-22 落地方式与遗留**：二进制解析顺序为 `MULTICA_RG_PATH` → `@vscode/ripgrep` → PATH 上的 `rg`；都没有则回退内置扫描器，结果里 `engine: "node"`，面板底部直接写「未找到 ripgrep，已回退到内置扫描器」。**打包内置 `rg` 已随 B19 落地**（依赖 + `asarUnpack`），解析顺序不变，只是第二档在打包版里真的有东西可用。
+>
+> **G-22 打包侧的两个事实（B19 取证）**：① `@vscode/ripgrep` 自 1.18 起是纯 JS 包装，二进制在**按平台的 optional 依赖**里（`@vscode/ripgrep-win32-x64` 等），`rgPath` 是该包 `require.resolve` 出来的真实路径——所以 `asarUnpack` 只写 `@vscode/ripgrep/**` 会让可执行文件留在归档内（现象是"装了 ripgrep 却从没用上"）；通配必须是 `**/node_modules/@vscode/ripgrep*/**`。② 打包版给出的路径在 `app.asar` 里，`fs` 说有、`spawn` 却执行不了，所以 `unpackedBinaryPath` 把它改写到 `app.asar.unpacked`（只改第一个 `app.asar`，已解包的路径不再追加）。
 >
 > **G-22 实测发现（必须记住）**：`rg PATTERN` 在**没有路径参数且 stdin 不是 TTY** 时不去遍历工作目录，而是把 stdin 当输入读，于是永久挂起且零输出。`spawn` 默认给管道，第一版因此每次搜索都卡死。现在参数始终带 `-- .`，且 spawn 用 `stdio: ["ignore","pipe","pipe"]`，两道都堵上。这条只能靠活体测试发现，纯函数测试抓不到。
 >
@@ -241,6 +243,7 @@
 | B16 | G-21 | `feat(explorer): F2 重命名符号与 Ctrl+. 代码操作` | typecheck 双端 + eslint + explorer vitest 356 例；`workspace-edit.test.ts` 28 例（含 `applyWorkspaceEditToDisk` 8 例） |
 | B17 | G-23 | `feat(explorer): 搜索替换——先出计划再写盘` | typecheck 双端 + eslint + explorer vitest 388 例；`search-replace.test.ts` 26 例、`search-panel.test.tsx` 新增 6 例 |
 | B18 | G-39 | `feat(explorer): 变更列表的勾选、暂存与提交` | typecheck 双端 + eslint + explorer vitest 399 例；`change-list.test.tsx` 11 例 |
+| B19 | G-22（打包侧） | `feat(desktop): 打包内置 ripgrep（依赖 + asarUnpack + asar 路径改写）` 与 `fix(scripts): 依赖目录检查在 CRLF 检出下解析为空` | `ripgrep.test.ts` 27 例（含 4 例新 `unpackedBinaryPath`，实跑内置 `rg 15.0.0`）；`check-dependency-catalog.test.mjs` 7 例（新增 1 例 CRLF）；`typecheck:node` + eslint exit 0；**未做完整 `--dir` 打包**（见下方取证说明） |
 
 > B6 里 G-08 ~ G-10 当时被列为"待办/待人工核对"（缺文案、误判 `Ctrl+G` 为 Monaco 自带），实际由 B8 补齐。
 
@@ -269,6 +272,7 @@ pnpm run typecheck:web
 | 2026-12-04 | B13 落盘：G-36、G-37、G-38 完成；补 G-36「gitlens 而非 VS Code」「每行不合并」「失败不吞」三处说明；G 组只剩 G-21/G-23/G-29~G-32/G-39 五类需裁决项 |
 | 2026-12-04 | 提交号回填：新增「批次 → 提交号」表（B8 ~ B13），G-08 ~ G-20 逐行补齐哈希；下一步列表更新 |
 | 2026-12-04 | 裁决并落盘 B14 ~ B18：9 条写操作**全部放行**，按"先确认、可撤销"实现——G-21/G-23/G-29~G-32/G-39 完成；P-05/P-06 状态由「挂起」更正为「已完成（B7）」，原因记在 P 组正文；G-35 由「进行中」更正为「已完成（B7/B13）」。G 组 39 条至此全部落地 |
+| 2026-12-04 | B19：打包内置 `rg` 落地（依赖 + `asarUnpack` + `app.asar` 路径改写）；顺带修 `check-dependency-catalog.mjs` 在 CRLF 检出下把整份 `pnpm-workspace.yaml` 解析为空的老毛病（它当时报的是"允许清单该删"，与实际依赖毫无关系）。完整 `--dir` 打包未能跑通，替代取证与跨架构边界写在「下一步」第 4 条 |
 
 ## 7. 进度看板（滚动更新）
 
@@ -291,6 +295,7 @@ pnpm run typecheck:web
 | B16 | `df3037ee0` | G-21 |
 | B17 | `81cbbc631` | G-23 |
 | B18 | `9f17e4112` | G-39 |
+| B19 | `0d3e972b0`（打包）/ `3ebbb14df`（脚本） | G-22 打包侧；另含 `scripts/check-dependency-catalog.mjs` 的 CRLF 修复 |
 
 ### P 组
 
@@ -315,7 +320,7 @@ pnpm run typecheck:web
 | L1 编辑器渲染 | G-01 ~ G-10 | 无 |
 | L1 标签与导航 | G-11 ~ G-16 | 无 |
 | L3 语言与诊断 | G-17 ~ G-21（G-18~G-20 观感待人工核对） | 无 |
-| L4 搜索 | G-22 ~ G-27 | `rg` 内置打包待发布侧验证 |
+| L4 搜索 | G-22 ~ G-27 | 无（`rg` 内置打包已随 B19 落地，见下方取证说明） |
 | L2 树与文件操作 | G-28 ~ G-34 | 无 |
 | L5 Git 深化 | G-35 ~ G-39 | 无 |
 
@@ -324,4 +329,6 @@ pnpm run typecheck:web
 1. 人工核对 P 组与 L1 的观感项，回填"未通过"的条目。
 2. 人工核对写入类能力的活体表现（测试只覆盖逻辑，不覆盖浏览器与桌面外壳）：G-29 ~ G-32（新建/重命名/删除进回收站/拖拽）、G-21（`F2` 改名是否真的改动全仓库引用）、G-23（替换的预览行与写盘结果一致）、G-39（提交后图与变更列表同步刷新）。
 3. 收尾全量验证（typecheck 双端 + explorer/stores/main/lsp vitest + eslint），回填所有提交号。
-4. 发布侧：把 `@vscode/ripgrep` 加为依赖并 `asarUnpack`，让打包后的应用不依赖用户机器上的 `rg`。**这是本台账唯一未落地项**，且属 electron-builder 配置，必须在打包环境验证，不在测试环境自证。
+4. 发布侧：`@vscode/ripgrep` 已加为依赖并配 `asarUnpack`（B19），**但完整 `--dir` 打包未在本环境跑通**——electron-builder 要先从 GitHub 下 158 MB 的 `electron-v44.9.3-win32-x64.zip`，本机连续重试 19 分钟仍在 `retrying`，只能中止。已用可自证的替代取证（见下），**在能出包的机器上仍需看一眼** `dist/win-unpacked/resources/app.asar.unpacked/node_modules/@vscode/ripgrep-win32-x64/bin/rg.exe` 是否存在、`--version` 是否打得出 `ripgrep 15.0.0`。
+   **B19 的替代取证【实测】**：① 用 electron-builder 自己的 `createLazyProductionDeps()` 列出它将打包的生产依赖，436 项里含 `@vscode/ripgrep@1.18.0` 与 `@vscode/ripgrep-win32-x64@1.18.0 (optional)`，后者解析目录为 `node_modules/.pnpm/@vscode+ripgrep@1.18.0/node_modules`；② 用 electron-builder 实际依赖的 `minimatch@10.2.4` 跑 `**/node_modules/@vscode/ripgrep*/**`，对 `node_modules/@vscode/ripgrep/…`、`node_modules/@vscode/ripgrep-win32-x64/bin/rg.exe`、`node_modules/.pnpm/…/node_modules/@vscode/ripgrep-win32-x64/bin/rg.exe` 三种布局全部命中，对 `node_modules/react/index.js` 不命中；③ 在 Electron 44 的 Node（v24.22）下 `require("@vscode/ripgrep").rgPath` 可解析且 `rg --version` 打出 `ripgrep 15.0.0 (rev 3a612f88b8)`。
+   **跨架构残留**：optional 依赖只装宿主平台的，所以 arm64 Mac 上出的 x64 包不会带 x64 `rg`（解析时包装包直接抛错 → 落到 PATH 或内置扫描器）。要覆盖需在 `pnpm.supportedArchitectures` 里显式列 `cpu/os`，那会让安装体积翻数倍——本轮不做，作为已知边界记在这里。
