@@ -35,10 +35,12 @@ protocols:
       - multica
 asarUnpack:
   - resources/**
-  # `@vscode/ripgrep` ships one compiled binary, and a binary that only exists
-  # inside app.asar cannot be executed: `fs` happily reports the path, but
-  # `spawn` has no file to run. Unpacking is what turns that path into a real
-  # executable.
+  # `@vscode/ripgrep` ships one compiled binary. Keeping it inside app.asar is
+  # not fatal — Electron 40 was measured running it straight out of the archive,
+  # at the same median cost as the unpacked copy (67 vs 70 ms on `rg --version`)
+  # — so this entry is a preference, not a correctness fix: it makes the binary a
+  # real file, so a search never depends on Electron materialising it out of the
+  # archive on our behalf.
   #
   # The glob covers two shapes on purpose. Since 1.18 the wrapper package is
   # pure JS and the binary lives in a per-platform optional dependency

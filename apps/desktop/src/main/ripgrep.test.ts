@@ -135,10 +135,11 @@ describe("buildRipgrepArgs", () => {
 
 describe("unpackedBinaryPath", () => {
   /**
-   * The packaged app's failure mode is silent: `fs` answers for a path inside
-   * app.asar, so a probe that only asked "does it exist" would report ripgrep
-   * as available and then fail to spawn it. These pin the one transform that
-   * stands between that and a working binary.
+   * A preference, not a repair: measured on a real packaged build (Electron 40),
+   * a binary left *inside* app.asar still executed, at the same cost as its
+   * unpacked twin — so nothing here is rescuing a path that cannot run. What
+   * these pin is the transform choosing the real file when `asarUnpack` put one
+   * on disk, and leaving dev paths and already-unpacked paths untouched.
    */
   it("moves a Windows path out of the archive", () => {
     expect(

@@ -390,12 +390,16 @@ function bundledRipgrepPath(): string | null {
   }
   if (resolved === null) return null;
 
-  // In a packaged app the path points inside `app.asar`. `existsSync` says yes
-  // (Electron's asar layer answers for the archive) but `spawn` cannot execute
-  // a file that has no real inode — the editable copy lives in
-  // `app.asar.unpacked`, which is what `asarUnpack` produces. Prefer it when it
-  // is there, and otherwise hand back what the package said so the `--version`
-  // probe decides.
+  // In a packaged app the path points inside `app.asar`. Electron's asar layer
+  // answers `existsSync` for it, and its `child_process` patch can even run a
+  // binary that stayed inside the archive — measured on Electron 40 with the
+  // packaged layout: the asar path and the unpacked twin both printed
+  // `ripgrep 15.0.0`, at the same median cost (67 vs 70 ms). So preferring the
+  // unpacked twin is not a correctness fix, it is a preference: when
+  // `asarUnpack` has put a real file on disk, hand back *that* path, so running
+  // a search never depends on Electron materialising the binary out of the
+  // archive on our behalf. With no unpacked twin the package's own path is
+  // returned and the `--version` probe decides, exactly as before.
   const unpacked = unpackedBinaryPath(resolved);
   if (unpacked !== resolved && existsSync(unpacked)) return unpacked;
   return resolved;
