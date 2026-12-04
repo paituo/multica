@@ -1,0 +1,224 @@
+# 探查窗口对齐 VS Code：实施清单与验收标准
+
+> 本文是**唯一的执行台账**。每一项都要能被打勾或被打回；打勾前必须贴出验收证据（命令输出 / 用例名 / 人工核对点）。
+> 条目来源：① 对 `apps/desktop/src/{main,renderer,shared}` 中 explorer 相关源码的复核（P 组）；
+> ② 对 VS Code 查看侧能力（资源管理器 / 编辑器 / 搜索 / 源代码管理）的逐域对照（G 组）。
+> 不在本文里的"改动"不在本轮范围内；需要新增条目时先在本文件登记，再动手。
+
+## 0. 判据与边界
+
+- **参照物**：VS Code 1.9x 的默认键位与默认设置（不启用扩展）。凡与 VS Code 默认值不同者，必须在条目里写明"为什么故意不同"。
+- **窗口定位**：这是"任务查看器"，不是通用 IDE。写入类能力（改文件、切分支、stage、安装扩展）一律单列为"需裁决"，不随实现一起落地。
+- **不在范围**：调试器、终端、任务运行、扩展宿主、多根工作区管理、Remote/容器。
+- **当前进行中工作**：`docs/方案_Git三类提交视图.md` 的实现（`changes-panel.tsx`、`commit-graph.tsx`、`commit-list.tsx`、`branch-sections.tsx`、`explorer-git-parse.ts`、`explorer-ipc.ts` 的 git 段）工作树未提交。
+  为避免互相覆盖，**P-05 / P-06 与所有 Git 数据层改动先挂起**，等那批工作落盘并提交后再做；本轮不碰这些文件。
+
+## 1. 总览
+
+| 组 | 含义 | 条数 | 本轮目标 |
+|---|---|---|---|
+| P | 既有实现缺陷 | 11 | 必修 8 条全部修完；P-05/P-06 因并发工作挂起 |
+| G | 缺失的查看侧能力 | 39 | 按 L0→L5 分层，本轮完成 L1（编辑器渲染/导航） |
+| 合计 | | 50 | |
+
+分层与顺序（改过一次，理由见 `日志_2026-12-04.md` 第二轮）：**L0 修缺陷 → L1 编辑器渲染与标签 → L3 诊断与语义 → L4 搜索 → L2 树增强 → L5 Git 深化**。
+先 L0 的理由：文件监听（G-40）与折叠（G-02）一旦落地，`file-viewer.tsx` 的同 URI 重建会从"偶发"变成"每存一次崩一次"。
+
+状态图例：`待办` / `进行中` / `已完成` / `挂起`（有前置）/ `需裁决`（写操作）/ `不做`（附理由）。
+
+---
+
+## 2. P 组：既有实现缺陷
+
+### P-01 同一 URI 重复 `createModel` 抛异常（阻断级）
+
+- 位置：`renderer/src/components/explorer/file-viewer.tsx` 模型同步 effect。
+- 现象：刷新（窗口重新聚焦、刷新按钮、切回标签）时对同一 `file://` URI 再调 `monaco.editor.createModel`，Monaco 直接抛 `ModelService: Cannot add model because it already exists`；旧 model 在 `setModel` 之后才 `dispose`，顺序也反了。
+- 修法：按 URI 复用——同 URI 已有 model 时用 `applyEdits` 原地替换文本（保留滚动位置、查找词、折叠态）；只有新 URI 才 `createModel`；被别的标签借用的 model 不 dispose。
+- 验收：
+  1. 打开一个文件 → 触发一次刷新（切走再切回窗口）→ 控制台无 `Cannot add model`，滚动位置不回到顶部。
+  2. 打开两个不同文件来回切换 10 次，model 数量不增长（`monaco.editor.getModels().length` 稳定）。
+  3. `vitest run src/renderer/src/components/explorer` 全绿。
+
+### P-02 差异视图"第 n / N 处变更"恒为 0（必修）
+
+- 位置：`diff-view.tsx` 变更订阅 effect，依赖数组只有 `[pair, renderable]`。
+- 现象：effect 首次运行时 diff 编辑器尚未创建（`monacoReady=false`），之后就绪不再重跑，`changeCount` 永远 0，上下箭头永久禁用，计数条永远显示"0 处变更"。
+- 修法：依赖补 `monacoReady` 与"宿主是否挂载"，并在 `sync()` 里容忍 `getLineChanges()` 返回 null（首次 diff 计算前）。
+- 验收：打开任意有改动的 diff → 工具栏出现 `1 / N 处变更`；点上/下箭头能跳，序号跟随光标变化。
+
+### P-03 差异编辑器在宿主未挂载时创建失败且不重试（必修）
+
+- 位置：`diff-view.tsx` 创建 effect，依赖 `[monacoReady]`。
+- 现象：首次渲染时若 `pair.problem !== null` 或两侧都为空，`hostRef` 未渲染；等数据变成可渲染后，创建 effect 不会重跑，于是永远没有编辑器（空白）。
+- 修法：把"可渲染且非空"纳入创建依赖；`empty` 的计算上移到 effect 之前。
+- 验收：先打开一个二进制/超大文件的 diff（显示提示）→ 再打开一个有改动的 diff → 正常渲染出差异，无需重开窗口。
+
+### P-04 F7 / Alt+↑↓ 在编辑器获得焦点时失效（必修）
+
+- 位置：`diff-view.tsx` 键盘守卫 `if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;`
+- 现象：Monaco 的输入靠一个隐藏 `<textarea class="inputarea">`，点进编辑器后 `event.target` 就是它，守卫把 F7/Alt+↑↓ 全部吞掉——越"在编辑器里"越用不了。
+- 修法：目标在编辑器宿主内（`hostRef.current.contains(target)`）时放行；仍然拦截工具栏里真实的输入框。
+- 验收：鼠标点进差异正文后按 F7 → 跳到下一处变更；在工具栏输入框里按 F7 → 不跳（不抢输入）。
+
+### P-05 暂存区（Staged）差异实际是 HEAD↔工作区（必修，**挂起**）
+
+- 位置：`main/explorer-ipc.ts` `EXPLORER_FILE_PAIR_CHANNEL`：worktree 目标硬编码 `base = "HEAD"`，modified 侧一律读磁盘。
+- 现象：同一个文件同时有"已暂存"和"未暂存"改动时，Staged 组与 Changes 组看到的是同一份 diff，暂存区内容被完全忽略。
+- 修法：`filePair` 增加 `side: "index" | "worktree"`；index 侧 modified 取 `:<path>`（`git cat-file`/`git show :0:<path>`），base 取 `HEAD`。
+- 验收：`git add` 一个文件后再改一行 → Staged 组显示到暂存那一版为止，Changes 组只显示暂存之后的新改动；两组相加等于"HEAD→工作区"。
+- 挂起原因：`explorer-ipc.ts` 正被 Git 三类提交视图的实现占用，改动会冲突。
+
+### P-06 Git 失败被 `.catch(() => "")` 吞成"没有改动"（必修，**挂起**）
+
+- 位置：`collectWorktreeChanges` / `collectBranchChanges` 中的 `git diff --numstat` / `--name-status`。
+- 现象：git 报错（索引锁、对象损坏、pathspec 异常）时退化成空字符串，UI 呈现为"这个仓库没有改动"，与真实状态相反；行数统计也会静默变成 `—`。
+- 修法：失败向上抛，由 handler 转成 `failure("failed", stderr)`；确实可降级的字段单独标注 `partial: true`。
+- 验收：临时把索引文件设为不可读（或对一个损坏仓库）→ 变更面板显示错误原因，而不是空列表。
+- 挂起原因：同 P-05。
+
+### P-07 符号跳转开出的标签掉出仓库上下文（必修）
+
+- 位置：`explorer-window.tsx` `openLocation` + `main/explorer-ipc.ts` `EXPLORER_CLASSIFY_CHANNEL`。
+- 现象：`classify` 返回的 `relative` 是**相对窗口根**的路径，而标签固定写 `repoId: null`、`path: relative`。daemon 布局下树里是 `dir:<repo>` 分区、路径相对仓库，于是：同一文件出现两个标签（一个来自树、一个来自跳转）、树里永远不选中、`autoReveal` 失效、标签恢复后定位不到。
+- 修法：渲染进程用 `repos[].relativePath` 做最长前缀匹配，把 `relative` 还原成"仓库 id + 仓库内相对路径"；匹配不到才回退 `repoId: null`。
+- 验收：
+  1. 从 A 文件 F12 跳到同仓库 B 文件 → 只出现一个 B 标签；左树选中 B 并展开祖先。
+  2. 关闭窗口重开 → B 标签仍在，且切到它时树仍能选中。
+  3. `explorer-window.test.tsx` 新增一条覆盖 `dir:` 布局的用例。
+
+### P-08 gopls 猝死导致主进程未捕获异常（必修）
+
+- 位置：`main/lsp/session.ts` `send()`：只有 `try/catch` 包 `child.stdin.write`。
+- 现象：`stdin.write` 是异步写，EPIPE 以 `'error'` 事件抛出，`try/catch` 接不到 → Electron 主进程 uncaught exception，整个应用消失。
+- 修法：`child.stdin.on("error", ...)` → `finish(null)`；`write` 加回调兜底。
+- 验收：`vitest run src/main/lsp` 新增用例——写入已销毁的 stdin 不抛未捕获异常，会话转 `alive === false`，`onExit` 被调用一次。
+
+### P-09 全局快捷键在后台标签上照样响应（必修）
+
+- 位置：`file-viewer.tsx` 三个 `window.addEventListener("keydown")`（`Ctrl+Shift+O`、`Ctrl+Shift+V`、预览态 `Ctrl+F`），依赖数组漏 `visible`。
+- 现象：所有标签常驻挂载、只切 `hidden`，所以开 5 个标签按一次 `Ctrl+Shift+O`，5 个面板同时弹出符号选择器；`Ctrl+F` 同理会开多个查找条。
+- 修法：三个 effect 都加 `visible` 到依赖并在 `!visible` 时直接返回。
+- 验收：开 3 个文件标签，在最后一个按 `Ctrl+Shift+O` → 只弹 1 个选择器（`document.querySelectorAll('[role="dialog"]').length === 1` 或等价断言）；切到别的标签再按，仍只弹 1 个。
+
+### P-10 编辑器能力被整体关掉（必修，观感与可用性）
+
+- 位置：`monaco-setup.ts` `BASE_EDITOR_OPTIONS`。
+- 现象：`minimap` / `folding` / `stickyScroll` / `guides.indentation` / `guides.bracketPairs` / `occurrencesHighlight` / `selectionHighlight` / `renderLineHighlight` 全关。理由写的是"避免与自绘 gutter 重复"，实际是自我合理化——VS Code 默认全开，读者失去的是折叠、当前符号高亮、同类词高亮、当前行、缩进参考线、minimap。
+- 修法：按 VS Code 默认值打开（`stickyScroll.maxLineCount: 5`、`folding` 开且 `showFoldingControls: "mouseover"`、`occurrencesHighlight: "singleFile"`、`guides.bracketPairs: true`、`bracketPairColorization.enabled: true`）；`glyphMargin` 保持关闭（没有断点，等 G-17 诊断落地再开）。
+- 验收：打开一个 300 行的 Go 文件 → 行号右侧有折叠箭头、当前行有底色、光标停在 `fmt` 上同文件其它 `fmt` 有淡底、有 minimap、有缩进参考线；滚动时顶部有 sticky 作用域行。
+
+### P-11 切回并排视图后原文行号不再显示（应修）
+
+- 位置：`diff-view.tsx` `updateOptions({ ...(layout === "inline" ? INLINE_ONLY : null) })`。
+- 现象：`hideOriginalLineNumbers` 只在 inline 时被设为 `true`，切回 split 时从不设回 `false`，于是并排视图左侧行号整列消失。
+- 修法：显式传 `hideOriginalLineNumbers: layout === "inline"`。
+- 验收：并排 → 内联 → 并排，三个来回后左侧行号仍正常显示。
+
+---
+
+## 3. G 组：缺失的查看侧能力
+
+### L1 编辑器渲染（本轮做）
+
+| ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| G-01 | minimap | `editor.minimap.enabled` 默认 true | 关闭 | 右侧出现 minimap，悬停显示滑块；窄窗（<640px）自动隐藏 | 待办 |
+| G-02 | 代码折叠 | `folding` + `Ctrl+Shift+[ / ]`、`Ctrl+K Ctrl+0/J` | 关闭 | 折叠箭头可用；四个键位都能折叠/展开；折叠态在刷新后保留 | 待办 |
+| G-03 | sticky scroll | `editor.stickyScroll.enabled` 默认 true | 关闭 | 滚动超过一屏时顶部叠出当前作用域行，点击可跳 | 待办 |
+| G-04 | 缩进/括号参考线 + 括号着色 | `guides.indentation` / `bracketPairColorization` | 全关 | 有竖向缩进线；嵌套括号三色可辨；光标处括号对高亮 | 待办 |
+| G-05 | 当前符号出现处高亮 | `occurrencesHighlight: "singleFile"` | `off` | 光标落在标识符上，同文件其它出现处有淡底 | 待办 |
+| G-06 | 选中同词高亮 | `selectionHighlight` 默认 true | false | 选中一个词，其它同词高亮 | 待办 |
+| G-07 | 当前行高亮 | `renderLineHighlight: "line"` | `none` | 光标所在行有整行底色 | 待办 |
+| G-08 | 空白字符显示开关 | `renderWhitespace`（视图菜单） | 无 | 工具栏可切换 `selection/all/none`，选择随标签持久化 | 待办 |
+| G-09 | 行号模式 | `editor.lineNumbers` on/off/relative | 固定 on | 工具栏可切三态；relative 下显示相对行号 | 待办 |
+| G-10 | 转到行 | `Ctrl+G` | Monaco 自带，未验证 | 按 `Ctrl+G` 弹出输入框，输入 `120:5` 跳到 120 行 5 列 | 待办 |
+
+### L1 标签与导航
+
+| ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| G-11 | 预览态标签 | 单击预览（斜体）、双击固定、`workbench.editor.enablePreview` | 无，单击即固定 | 树里单击一个文件 → 标签斜体，再单击另一个文件复用同一标签；双击转正体 | 待办 |
+| G-12 | 标签拖拽重排 | 默认开 | 无 | 拖动标签可换位，顺序在重开窗口后保持 | 待办 |
+| G-13 | 标签溢出 | 溢出后滚动 + 下拉列表 | 横向滚动 | 标签数超过宽度时出现滚动箭头与"打开的编辑器"下拉 | 待办 |
+| G-14 | 编辑器历史导航 | `Alt+←/→`、`Ctrl+Tab` MRU | 无 | `Alt+←` 回到上一个光标位置/文件，`Alt+→` 前进；`Ctrl+Tab` 按最近使用排序 | 待办 |
+| G-15 | 分屏对照 | `Ctrl+\` 左右分屏 | 单栏 | 同一文件可左右两栏独立滚动；关掉右栏不影响左栏 | 待办 |
+| G-16 | 关闭未修改标签 | `Ctrl+K U` | 无 | 一键关闭所有非固定的文件标签，任务标签保留 | 待办 |
+
+### L3 语言与诊断
+
+| ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| G-17 | Problems 面板 | 底部问题面板 + 状态栏计数 | 诊断已回流但无人消费 | 侧栏新增"问题"视图，按文件分组、可点击跳转、显示严重级与来源 | 待办 |
+| G-18 | 语义高亮 | `semanticTokens` | 无（只有 monarch 语法色） | Go 文件里参数/局部变量/函数名按语义分类着色，且与语法色不冲突 | 待办 |
+| G-19 | 悬停提示 | LSP `hover` | 无 | 悬停标识符 300ms 弹出类型/文档；`Ctrl+K Ctrl+I` 也可唤起 | 待办 |
+| G-20 | 内联提示 | `inlayHints`（Go 变量类型/参数名） | 显式 `off` | Go 文件里 `:=` 右侧显示推断类型 | 待办 |
+| G-21 | 重命名符号 / 代码操作 | `F2` / `Ctrl+.` | 无 | **需裁决**：属于写操作 | 需裁决 |
+
+### L4 搜索
+
+| ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| G-22 | ripgrep 后端 | 搜索走 ripgrep | 主进程 JS 逐文件 `readFile` + 正则 | 1 万文件仓库关键字搜索 < 300ms 返回首批；`.gitignore` 语义与 `rg` 一致；主进程不因大仓库卡住 | 待办 |
+| G-23 | 搜索结果替换 | `Ctrl+Shift+H` 替换预览→应用 | 无（明确不做） | **需裁决**：写操作，需确认/预览/撤销链路 | 需裁决 |
+| G-24 | 搜索历史 | 输入框下拉最近查询 | 无 | 聚焦输入框显示最近 10 条，可键盘选择 | 待办 |
+| G-25 | 搜索范围 | 当前文件 / 选中内容 / 工作区 | 只有工作区 | `Ctrl+F` 在编辑器内是本文件；侧栏提供"仅选中项"开关 | 待办 |
+| G-26 | 搜索进度与取消 | 结果流式出现、可取消 | 一次性返回，无进度 | 搜索中显示已扫描文件数与耗时；点取消立刻停止 | 待办 |
+| G-27 | 结果排序/分组 | 按文件分组、可按名称/计数排序 | 按文件分组 | 可切换"按匹配数降序" | 待办 |
+
+### L2 树与文件操作
+
+| ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| G-28 | 多选 | `Ctrl`/`Shift` 多选 | 单选 | 选中多行后右键"复制路径"输出多行；Shift 连选 | 待办 |
+| G-29 | 树内新建文件/文件夹 | 资源管理器工具栏 | 无 | **需裁决**：写操作 | 需裁决 |
+| G-30 | 重命名 | `F2` | 无 | **需裁决**：写操作 | 需裁决 |
+| G-31 | 删除 | `Delete`（进回收站） | 无 | **需裁决**：写操作 | 需裁决 |
+| G-32 | 拖拽移动 | 默认开 | 无 | **需裁决**：写操作 | 需裁决 |
+| G-33 | 排序方式 | 名称/类型/修改时间 + 文件夹优先 | 固定按名称 | 右键或工具栏切换排序，选择持久化 | 待办 |
+| G-34 | 文件图标 | Seti 图标主题 | 无（统一图标） | 按扩展名显示不同图标与颜色 | 待办 |
+
+### L5 Git 深化
+
+| ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| G-35 | 三类提交视图 | 未提交 / 未推送 / 已推送 | 进行中（另一批工作） | 三段互斥且并集等于"相对上游的全部提交"；空段不显示 | 进行中 |
+| G-36 | 行内 blame | `gitlens` 式，或 `Toggle Blame` | 无 | 每行尾显示 `作者 · 相对时间 · 摘要`，悬停显示提交详情；可一键关闭 | 待办 |
+| G-37 | 提交详情 | 提交节点展开 | 部分（提交图） | 选中提交显示作者/日期/父提交/文件数/±行数 | 待办 |
+| G-38 | 冲突标记与合并视图 | 冲突文件三栏 | 无 | 冲突文件在变更列表有独立分组与 `!` 标记 | 待办 |
+| G-39 | stage / unstage / 提交 | SCM 输入框 | 无 | **需裁决**：写操作 | 需裁决 |
+
+---
+
+## 4. 执行批次（每批一个原子提交）
+
+| 批次 | 内容 | 提交信息 | 验证 |
+|---|---|---|---|
+| B1 | P-01 | `fix(explorer): reuse the model for a re-read file instead of recreating it` | typecheck + explorer vitest |
+| B2 | P-02 P-03 P-04 P-11 | `fix(explorer): make the diff counter, host mount and F7 navigation actually work` | 同上 + 人工 diff 核对 |
+| B3 | P-08 | `fix(lsp): never let a dead stdin crash the main process` | `vitest run src/main/lsp` |
+| B4 | P-09 | `fix(explorer): only the visible tab answers window shortcuts` | explorer vitest |
+| B5 | P-07 | `fix(explorer): keep symbol-jump tabs inside their repository` | explorer vitest |
+| B6 | P-10 G-01..G-10 | `feat(explorer): restore the editor features VS Code has on by default` | typecheck + 人工核对清单 |
+| B7 | P-05 P-06 | 待 Git 三类提交视图落盘后再排 | — |
+
+## 5. 每批必跑的验证
+
+在 `apps/desktop` 下：
+
+```
+pnpm run typecheck:node
+pnpm run typecheck:web
+..\..\node_modules\.bin\vitest.cmd run src/renderer/src/components/explorer src/main/lsp
+```
+
+人工核对（每批都要在日志里写结论，不写"应该没问题"）：
+1. 打开真实任务窗口，按验收标准逐条点。
+2. 至少一个 Go 文件（有 gopls）+ 一个非 Go 文件 + 一个 diff + 一个 markdown 预览。
+3. 关闭整个窗口重开，确认标签与视图偏好仍在。
+
+## 6. 变更记录
+
+| 日期 | 变更 |
+|---|---|
+| 2026-12-04 | 建表：P 组 11 条、G 组 39 条；P-05/P-06 因 Git 三类提交视图的并发改动挂起 |
