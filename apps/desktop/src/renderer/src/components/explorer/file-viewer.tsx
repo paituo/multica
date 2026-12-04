@@ -18,6 +18,7 @@ import { symbolChainAt } from "./document-symbols";
 import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
 import { FileStage } from "./file-stage";
 import { GotoLineBar } from "./goto-line-bar";
+import { lspEditorOptions } from "./lsp-editor-options";
 import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
 import { type LspConnection, connectLanguageServer, releaseLanguageServer } from "./lsp-client";
 import { outlineFromText } from "./outline-from-text";
@@ -785,6 +786,12 @@ export function FileViewer({
       lineNumbers,
     });
   }, [fontSize, wordWrap, renderWhitespace, lineNumbers, hasText]);
+
+  // Inlay hints are drawn only when asked for. gopls serves them; before this
+  // the option was pinned off, so `:=` showed no inferred types anywhere.
+  useEffect(() => {
+    editorRef.current?.updateOptions(lspEditorOptions(connection !== null));
+  }, [connection, hasText]);
 
   // Monaco measures its container; while the preview is showing the host is
   // `display: none` and measures zero, so it has to be re-laid out on return.

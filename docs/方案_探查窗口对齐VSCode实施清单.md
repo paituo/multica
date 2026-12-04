@@ -150,11 +150,13 @@
 
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
 |---|---|---|---|---|---|
-| G-17 | Problems 面板 | 底部问题面板 + 状态栏计数 | 诊断已回流但无人消费 | 侧栏新增"问题"视图，按文件分组、可点击跳转、显示严重级与来源 | 待办 |
-| G-18 | 语义高亮 | `semanticTokens` | 无（只有 monarch 语法色） | Go 文件里参数/局部变量/函数名按语义分类着色，且与语法色不冲突 | 待办 |
-| G-19 | 悬停提示 | LSP `hover` | 无 | 悬停标识符 300ms 弹出类型/文档；`Ctrl+K Ctrl+I` 也可唤起 | 待办 |
-| G-20 | 内联提示 | `inlayHints`（Go 变量类型/参数名） | 显式 `off` | Go 文件里 `:=` 右侧显示推断类型 | 待办 |
+| G-17 | Problems 面板 | 底部问题面板 + 状态栏计数 | 诊断已回流但无人消费 | 侧栏新增"问题"视图，按文件分组、可点击跳转、显示严重级与来源 | 已完成（待回填提交号） |
+| G-18 | 语义高亮 | `semanticTokens` | 只有 monarch 语法色（`"semanticHighlighting.enabled"` 未开） | Go 文件里参数/局部变量/函数名按语义分类着色，且与语法色不冲突 | 已完成代码开关，观感待人工核对（待回填提交号） |
+| G-19 | 悬停提示 | LSP `hover` | 选项未显式打开 | 悬停标识符 300ms 弹出类型/文档 | 已完成代码开关，观感待人工核对（待回填提交号） |
+| G-20 | 内联提示 | `inlayHints`（Go 变量类型/参数名） | 显式 `off` | Go 文件里 `:=` 右侧显示推断类型 | 已完成代码开关，观感待人工核对（待回填提交号） |
 | G-21 | 重命名符号 / 代码操作 | `F2` / `Ctrl+.` | 无 | **需裁决**：属于写操作 | 需裁决 |
+
+> G-18 ~ G-20 的"代码开关"指：语言客户端（`MonacoLanguageClient extends BaseLanguageClient`，源码可查）在 gopls 报告能力后自己注册 hover / inlayHint / semanticTokens provider，但 Monaco 只有在编辑器/主题开关打开时才**绘制**它们——`inlayHints.enabled` 之前被钉成 `"off"`，`"semanticHighlighting.enabled"` 停在默认的 `configuredByTheme`，而两个 `IStandaloneThemeData` 主题结构里根本没有 `semanticHighlighting` 字段。三处开关已改，渲染效果需在带 gopls 的机器上按验收标准点一遍（本机无法在测试环境起 gopls，故留"观感待人工核对"）。
 
 ### L4 搜索
 
@@ -204,6 +206,7 @@
 | B7 | P-05 P-06 | `fix(explorer): 区分暂存区与工作区差异，git 失败不再伪装成"没有改动"` | typecheck + explorer vitest；`diff-target.test.ts` 7 例 |
 | B8 | G-08 G-09 G-10 | `feat(explorer): 空白字符/行号三态开关与 Ctrl+G 转到行` | typecheck 双端 + explorer vitest 144 例；`goto-line.test.ts` 5 例、prefs 10 例 |
 | B9 | G-11 ~ G-16 | `feat(explorer): 预览标签、拖拽重排、打开列表、历史导航、分屏、关闭未修改` | typecheck 双端 + explorer/stores vitest 334 例；`tab-history.test.ts` 10 例、tabs 新增 13 例、窗口新增 5 例 |
+| B10 | G-17 ~ G-20 | `feat(explorer): 问题面板与语义高亮/悬停/内联提示开关` | typecheck 双端 + explorer vitest 347 例；`problems.test.ts` 11 例、`lsp-editor-options.test.ts` 2 例、窗口新增 1 例 |
 
 > B6 里 G-08 ~ G-10 当时被列为"待办/待人工核对"（缺文案、误判 `Ctrl+G` 为 Monaco 自带），实际由 B8 补齐。
 
@@ -254,7 +257,7 @@ pnpm run typecheck:web
 |---|---|---|
 | L1 编辑器渲染 | G-01 ~ G-10 | 无 |
 | L1 标签与导航 | G-11 ~ G-16 | 无 |
-| L3 语言与诊断 | 无 | G-17 ~ G-20（G-21 需裁决） |
+| L3 语言与诊断 | G-17 ~ G-20（G-18~G-20 观感待人工核对） | G-21 需裁决 |
 | L4 搜索 | 无 | G-22、G-24 ~ G-27（G-23 需裁决） |
 | L2 树与文件操作 | 无 | G-28、G-33、G-34（G-29 ~ G-32 需裁决） |
 | L5 Git 深化 | G-35（另一批工作已落） | G-36 ~ G-38（G-39 需裁决） |

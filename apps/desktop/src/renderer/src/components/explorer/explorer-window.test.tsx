@@ -53,6 +53,21 @@ vi.mock("../issue-window", async () => {
   return { IssueWindow: () => React.createElement("div", { "data-testid": "issue-window" }) };
 });
 
+/**
+ * The real panel reads Monaco's marker service, and importing `monaco-setup`
+ * pulls the editor's own CSS — which Vitest cannot load out of `node_modules`.
+ * The grouping rules (`problems.test.ts`) and the editor switches
+ * (`lsp-editor-options.test.ts`) are covered on their own; here only the wiring
+ * matters.
+ */
+vi.mock("./problems-panel", async () => {
+  const React = await import("react");
+  return {
+    useProblemMarkers: () => [],
+    ProblemsPanel: () => React.createElement("div", { "data-testid": "problems-panel" }),
+  };
+});
+
 // The auth store is a registered singleton created at app boot; the window only
 // reads two fields from it.
 vi.mock("@multica/core/auth", () => ({
@@ -206,8 +221,7 @@ describe("ExplorerWindow panels", () => {
     expect(gitStatus).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the hidden panel's data instead of re-reading it", async () => {
-    await renderWindow();
+  it("keeps the hidden panel's data instead of re-reading it", async () => {    await renderWindow();
     fireEvent.click(screen.getByRole("button", { name: strings.git }));
     await vi.waitFor(() => expect(gitLog).toHaveBeenCalledTimes(1));
 
@@ -216,6 +230,23 @@ describe("ExplorerWindow panels", () => {
     fireEvent.click(screen.getByRole("button", { name: strings.git }));
     expect(gitLog).toHaveBeenCalledTimes(1);
     expect(repos).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the Problems view from the rail and from Ctrl+Shift+M", async () => {
+    await renderWindow();
+    fireEvent.click(screen.getByRole("button", { name: strings.problems }));
+    expect(await screen.findByTestId("problems-panel")).toBeInTheDocument();
+    expect(document.querySelector('[data-explorer-panel="problems"]')?.className ?? "").not.toContain(
+      "hidden",
+    );
+
+    // Back to Files, then the keyboard route, so the second half proves the
+    // shortcut rather than the click.
+    fireEvent.click(screen.getByRole("button", { name: strings.files }));
+    fireEvent.keyDown(window, { key: "m", ctrlKey: true, shiftKey: true });
+    expect(document.querySelector('[data-explorer-panel="problems"]')?.className ?? "").not.toContain(
+      "hidden",
+    );
   });
 });
 

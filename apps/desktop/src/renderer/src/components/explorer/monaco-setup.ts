@@ -220,6 +220,16 @@ export const BASE_EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOpt
    * serves.
    */
   inlayHints: { enabled: "off" },
+  /**
+   * gopls sends `semanticTokens/full` and the client registers the provider,
+   * but Monaco paints those tokens only when this option is on — its default is
+   * `configuredByTheme`, and the two themes below are `IStandaloneThemeData`,
+   * which has no `semanticHighlighting` field at all. Without this, every
+   * parameter and local rendered in the monarch colour.
+   */
+  "semanticHighlighting.enabled": true,
+  /** VS Code's own hover delay. `enabled` is a string in this API. */
+  hover: { enabled: "on", delay: 300 },
   // `automaticLayout` is a ResizeObserver under the hood. It is what makes a
   // window resize re-wrap and re-measure the diff, which the hand-written
   // renderer had to do by hand and got wrong.

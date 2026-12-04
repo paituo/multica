@@ -66,6 +66,8 @@ import { useExplorerViewPrefs } from "@/stores/explorer-view-prefs";
 import { ChangesPanel } from "./changes-panel";
 import { DiffView } from "./diff-view";
 import { FilePanel } from "./file-panel";
+import { countProblems, groupProblems } from "./problems";
+import { ProblemsPanel, useProblemMarkers } from "./problems-panel";
 import { FileViewer } from "./file-viewer";
 import { SearchPanel } from "./search-panel";
 import { SidebarResizer } from "./sidebar-resizer";
@@ -93,7 +95,7 @@ import { TRAFFIC_LIGHT_CLEARANCE } from "../window-toolbar";
  * the search command, none of which belong in a single-task workbench.
  */
 
-type PanelMode = "files" | "changes" | "search";
+type PanelMode = "files" | "changes" | "search" | "problems";
 
 /**
  * Id of the content region the tab strip controls. `aria-controls` needs a
@@ -253,7 +255,15 @@ function ExplorerBody({
   }, [storedSidebarWidth]);
 
   const tabs = useExplorerTabs((state) => state.tabs);
-  const activeId = useExplorerTabs((state) => state.activeId);
+  /**
+   * Diagnostics, read from the marker service.
+   *
+   * Held here rather than inside the panel because the rail badge needs the
+   * same numbers: a badge that disagrees with the list it opens is worse than
+   * no badge.
+   */
+  const problemMarkers = useProblemMarkers(refreshToken);
+  const problemTotal = countProblems(groupProblems(problemMarkers)).total;  const activeId = useExplorerTabs((state) => state.activeId);
   const openTab = useExplorerTabs((state) => state.open);
   const closeTab = useExplorerTabs((state) => state.close);
   const closeOtherTabs = useExplorerTabs((state) => state.closeOtherTabs);
@@ -308,6 +318,10 @@ function ExplorerBody({
         // VS Code's `Ctrl+Shift+F`: the search view.
         event.preventDefault();
         selectPanel("search");
+      } else if (key === "m") {
+        // Vim's "messages" in VS Code, `Ctrl+Shift+M` there: the Problems view.
+        event.preventDefault();
+        selectPanel("problems");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -780,7 +794,7 @@ function ExplorerBody({
         strings={strings}
       />
       <div className="flex min-h-0 flex-1">
-        <ExplorerRail panel={panel} onChange={selectPanel} strings={strings} />
+        <ExplorerRail panel={panel} onChange={selectPanel} problemTotal={problemTotal} strings={strings} />
         <div className="mr-2 mb-2 flex min-h-0 flex-1 overflow-hidden rounded-page bg-page-canvas shadow-[var(--page-shadow,var(--surface-shadow))] ring-1 ring-page-border">
           <aside
             className="flex min-w-0 shrink-0 flex-col border-r border-border"
@@ -793,7 +807,13 @@ function ExplorerBody({
             )}
             <div className="flex items-center justify-between px-3 py-2">
               <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                {panel === "files" ? strings.files : panel === "search" ? strings.search : strings.changes}
+                {panel === "files"
+                  ? strings.files
+                  : panel === "search"
+                    ? strings.search
+                    : panel === "problems"
+                      ? strings.problems
+                      : strings.changes}
               </span>
               <span className="truncate pl-2 text-[11px] text-muted-foreground/70" title={rootInfo?.label}>
                 {rootInfo?.label ?? ""}
@@ -890,6 +910,28 @@ function ExplorerBody({
                         pending={reposPending}
                         error={reposError}
                         onOpenMatch={openMatch}
+                        strings={strings}
+                      />
+                    )}
+                  </div>
+                  <div
+                    className={panel === "problems" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+                    data-explorer-panel="problems"
+                  >
+                    {mountedPanels.includes("problems") && (
+                      <ProblemsPanel
+                        markers={problemMarkers}
+                        root={rootInfo?.worktree ?? null}
+                        onOpenProblem={(problem) =>
+                          // Markers carry the file's absolute path; `openLocation`
+                          // is the same entry point a symbol jump uses, so a
+                          // diagnostic in a file outside the task still opens.
+                          void openLocation({
+                            absolutePath: problem.path,
+                            line: problem.line,
+                            column: problem.column,
+                          })
+                        }
                         strings={strings}
                       />
                     )}
@@ -1671,10 +1713,12 @@ function FolderMark() {
 function ExplorerRail({
   panel,
   onChange,
+  problemTotal,
   strings,
 }: {
   panel: PanelMode;
   onChange: (panel: PanelMode) => void;
+  problemTotal: number;
   strings: ExplorerStrings;
 }) {
   return (
@@ -1700,6 +1744,14 @@ function ExplorerRail({
       >
         <GitBranch className="size-4" aria-hidden="true" />
       </RailButton>
+      <RailButton
+        active={panel === "problems"}
+        label={strings.problems}
+        onClick={() => onChange("problems")}
+        badge={problemTotal > 0 ? problemTotal : null}
+      >
+        <XCircle className="size-4" aria-hidden="true" />
+      </RailButton>
     </nav>
   );
 }
@@ -1708,18 +1760,21 @@ function RailButton({
   active,
   label,
   onClick,
+  badge = null,
   children,
 }: {
   active: boolean;
   label: string;
   onClick: () => void;
+  /** Count shown in the corner (problems). */
+  badge?: number | null;
   children: ReactNode;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      title={label}
+      title={badge === null ? label : `${label}（${badge}）`}
       aria-label={label}
       aria-pressed={active}
       className={[
@@ -1728,6 +1783,11 @@ function RailButton({
       ].join(" ")}
     >
       {children}
+      {badge !== null && (
+        <span className="absolute -right-0.5 top-0.5 min-w-[14px] rounded-full bg-destructive px-1 text-center text-[9px] leading-[14px] tabular-nums text-destructive-foreground">
+          {badge > 99 ? "99+" : badge}
+        </span>
+      )}
     </button>
   );
 }
