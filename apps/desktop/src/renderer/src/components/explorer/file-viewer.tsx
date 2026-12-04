@@ -17,6 +17,7 @@ import { CodeToolbar } from "./code-toolbar";
 import { symbolChainAt } from "./document-symbols";
 import { fileSurfaceFor, hasSourceMode, isMediaSurface } from "./file-kind";
 import { FileStage } from "./file-stage";
+import { GotoLineBar } from "./goto-line-bar";
 import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
 import { type LspConnection, connectLanguageServer, releaseLanguageServer } from "./lsp-client";
 import { outlineFromText } from "./outline-from-text";
@@ -157,6 +158,8 @@ export function FileViewer({
   const zoomCode = useExplorerViewPrefs((pref) => pref.zoomCode);
   const previewPref = useExplorerViewPrefs((pref) => pref.markdownPreview);
   const setPreview = useExplorerViewPrefs((pref) => pref.setMarkdownPreview);
+  const renderWhitespace = useExplorerViewPrefs((pref) => pref.renderWhitespace);
+  const lineNumbers = useExplorerViewPrefs((pref) => pref.lineNumbers);
   /**
    * Bumped to open the breadcrumb symbol picker from outside the row: the
    * toolbar's outline button and `Ctrl+Shift+O`. VS Code has no persistent
@@ -164,6 +167,8 @@ export function FileViewer({
    * rail preference is gone and this is the only symbol surface.
    */
   const [symbolPickerSeq, setSymbolPickerSeq] = useState(0);
+  /** `Ctrl+G`: the line-number widget, which this editor kernel does not ship. */
+  const [gotoOpen, setGotoOpen] = useState(false);
 
   const language = languageFor(path);
   const isMarkdown = language === "markdown";
@@ -774,8 +779,12 @@ export function FileViewer({
     editorRef.current?.updateOptions({
       fontSize,
       wordWrap: wordWrap ? "on" : "off",
+      // `renderWhitespace` and `lineNumbers` are the two VS Code "View" menu
+      // states this window was missing entirely.
+      renderWhitespace,
+      lineNumbers,
     });
-  }, [fontSize, wordWrap, hasText]);
+  }, [fontSize, wordWrap, renderWhitespace, lineNumbers, hasText]);
 
   // Monaco measures its container; while the preview is showing the host is
   // `display: none` and measures zero, so it has to be re-laid out on return.
@@ -812,6 +821,27 @@ export function FileViewer({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [visible, hasText, previewing]);
+
+  // VS Code's `Ctrl+G`. The chord is claimed by the workbench's quick-access
+  // service, which this window never loads (see `monaco-setup.ts`: only the
+  // base and host overrides are installed), so the widget is drawn here.
+  useEffect(() => {
+    if (!visible || !hasText || previewing) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== "g") return;
+      event.preventDefault();
+      setGotoOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [visible, hasText, previewing]);
+
+  // A tab switch or a flip to the preview must not leave the widget floating
+  // over a surface that is no longer the editor.
+  useEffect(() => {
+    if (previewing) setGotoOpen(false);
+  }, [previewing]);
 
   // VS Code's "open preview to the side"; here it flips the same pane.
   useEffect(() => {
@@ -851,8 +881,7 @@ export function FileViewer({
   }, [visible, previewing, findOpen]);
 
   /** Absolute on disk: an external tab already holds it, an in-tree one asks. */
-  const copyAbsolutePath = useCallback(async () => {
-    if (external) {
+  const copyAbsolutePath = useCallback(async () => {    if (external) {
       await writeClipboard(path);
       return;
     }
@@ -939,6 +968,9 @@ export function FileViewer({
       <CodeToolbar
         strings={strings}
         previewToggle={previewToggle}
+        // Source view only: while the rendered pane is showing, neither switch
+        // has anything to act on.
+        textViewToggles={hasText && !previewing}
         outlineToggle={
           hasText && !previewing ? { onOpen: () => setSymbolPickerSeq((value) => value + 1) } : undefined
         }
@@ -959,6 +991,19 @@ export function FileViewer({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <ContextMenu>
             <ContextMenuTrigger className="relative min-h-0 flex-1" render={<div />}>
+          {gotoOpen && (
+            <GotoLineBar
+              strings={strings}
+              lineCount={activeModel?.getLineCount() ?? 1}
+              onGo={(target) => {
+                setGotoOpen(false);
+                // `revealAt` is 0-based, the widget is 1-based: the reader types
+                // the number they see in the gutter.
+                revealAt(target.line - 1, target.column - 1);
+              }}
+              onClose={() => setGotoOpen(false)}
+            />
+          )}
           {/* Kept mounted while previewing so the editor survives the toggle. */}
           <div
             ref={hostRef}

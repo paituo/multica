@@ -23,6 +23,8 @@ beforeEach(() => {
     markdownPreview: false,
     showUntracked: true,
     sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+    renderWhitespace: "selection",
+    lineNumbers: "on",
   });
 });
 
@@ -78,6 +80,8 @@ describe("useExplorerViewPrefs", () => {
       markdownPreview: false,
       showUntracked: true,
       sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+      renderWhitespace: "selection",
+      lineNumbers: "on",
     });
   });
 
@@ -154,6 +158,59 @@ describe("useExplorerViewPrefs", () => {
   it("survives corrupt storage", () => {
     window.localStorage.setItem("multica_explorer_view_prefs", "{oops");
     expect(readViewPrefs().codeFontSize).toBe(DEFAULT_CODE_FONT_SIZE);
+  });
+});
+
+describe("whitespace and line-number switches", () => {
+  it("cycles whitespace in VS Code's menu order and wraps around", () => {
+    const { cycleRenderWhitespace } = useExplorerViewPrefs.getState();
+    // The stored default is `selection`, which sits in the middle of the cycle,
+    // so the first click goes forward to `all` rather than back to `none`.
+    cycleRenderWhitespace();
+    expect(useExplorerViewPrefs.getState().renderWhitespace).toBe("all");
+    cycleRenderWhitespace();
+    expect(useExplorerViewPrefs.getState().renderWhitespace).toBe("none");
+    cycleRenderWhitespace();
+    expect(useExplorerViewPrefs.getState().renderWhitespace).toBe("selection");
+  });
+
+  it("cycles the line-number mode on → relative → off → on", () => {
+    const { cycleLineNumbers } = useExplorerViewPrefs.getState();
+    cycleLineNumbers();
+    expect(useExplorerViewPrefs.getState().lineNumbers).toBe("relative");
+    cycleLineNumbers();
+    expect(useExplorerViewPrefs.getState().lineNumbers).toBe("off");
+    cycleLineNumbers();
+    expect(useExplorerViewPrefs.getState().lineNumbers).toBe("on");
+  });
+
+  it("persists both, because a reader's view state must outlive the tab", () => {
+    useExplorerViewPrefs.getState().setRenderWhitespace("all");
+    useExplorerViewPrefs.getState().setLineNumbers("relative");
+    const stored = JSON.parse(window.localStorage.getItem("multica_explorer_view_prefs") ?? "{}");
+    expect(stored.renderWhitespace).toBe("all");
+    expect(stored.lineNumbers).toBe("relative");
+    expect(readViewPrefs().renderWhitespace).toBe("all");
+    expect(readViewPrefs().lineNumbers).toBe("relative");
+  });
+
+  it("rejects a stored value from neither enum instead of passing it to Monaco", () => {
+    // Monaco silently ignores an unknown `renderWhitespace`, so a bad value that
+    // reached `updateOptions` would look like "the switch does nothing".
+    window.localStorage.setItem(
+      "multica_explorer_view_prefs",
+      JSON.stringify({ renderWhitespace: "bogus", lineNumbers: "sometimes" }),
+    );
+    expect(readViewPrefs().renderWhitespace).toBe("selection");
+    expect(readViewPrefs().lineNumbers).toBe("on");
+  });
+
+  it("does not rewrite storage when the mode is unchanged", () => {
+    const { setRenderWhitespace } = useExplorerViewPrefs.getState();
+    setRenderWhitespace("all");
+    window.localStorage.clear();
+    setRenderWhitespace("all");
+    expect(window.localStorage.getItem("multica_explorer_view_prefs")).toBeNull();
   });
 });
 

@@ -128,12 +128,30 @@ describe("ChangesPanel", () => {
     expect(within(row).getByText("U")).toBeInTheDocument();
   });
 
-  it("opens the diff of the row that was clicked, with the base it was listed against", async () => {
+  it("opens the diff of the row that was clicked, with the base and the side it was listed against", async () => {
     const onOpenDiff = renderChangesPanel();
-    // `both.ts` is listed twice, once per group; either row opens the same diff.
+    // `both.ts` is listed twice, once per group. The two rows are *not*
+    // interchangeable: the staged row shows HEAD↔index, the unstaged one
+    // HEAD↔disk. Sending the same side for both is what made the staged group
+    // show worktree content.
     const rows = await screen.findAllByTitle("src/both.ts");
+    expect(rows).toHaveLength(2);
+
     fireEvent.click(rows[0]);
-    expect(onOpenDiff).toHaveBeenCalledWith("root", expect.objectContaining({ path: "src/both.ts" }), "abc1234");
+    expect(onOpenDiff).toHaveBeenLastCalledWith(
+      "root",
+      expect.objectContaining({ path: "src/both.ts" }),
+      "abc1234",
+      "index",
+    );
+
+    fireEvent.click(rows[1]);
+    expect(onOpenDiff).toHaveBeenLastCalledWith(
+      "root",
+      expect.objectContaining({ path: "src/both.ts" }),
+      "abc1234",
+      "worktree",
+    );
   });
 
   it("hides a group's rows when its header is collapsed", async () => {

@@ -130,9 +130,9 @@
 | G-05 | 当前符号出现处高亮 | `occurrencesHighlight: "singleFile"` | 已打开 | 光标落在标识符上，同文件其它出现处有淡底 | 已完成 c0c74ff10 |
 | G-06 | 选中同词高亮 | `selectionHighlight` 默认 true | 已打开 | 选中一个词，其它同词高亮 | 已完成 c0c74ff10 |
 | G-07 | 当前行高亮 | `renderLineHighlight: "line"` | 已打开（主题色原为全透明，已补） | 光标所在行有整行底色 | 已完成 c0c74ff10 |
-| G-08 | 空白字符显示开关 | `renderWhitespace`（视图菜单） | 无 | 工具栏可切换 `selection/all/none`，选择随标签持久化 | 待办（要加菜单文案，等 strings.ts 空出） |
-| G-09 | 行号模式 | `editor.lineNumbers` on/off/relative | 固定 on | 工具栏可切三态；relative 下显示相对行号 | 待办（同上） |
-| G-10 | 转到行 | `Ctrl+G` | Monaco 自带 | 按 `Ctrl+G` 弹出输入框，输入 `120:5` 跳到 120 行 5 列 | 待人工核对（Monaco 默认键位，未额外绑定） |
+| G-08 | 空白字符显示开关 | `renderWhitespace`（视图菜单） | 无 | 工具栏可切换 `selection/all/none`，选择随标签持久化 | 已完成（待回填提交号） |
+| G-09 | 行号模式 | `editor.lineNumbers` on/off/relative | 固定 on | 工具栏可切三态；relative 下显示相对行号 | 已完成（待回填提交号） |
+| G-10 | 转到行 | `Ctrl+G` | 无（原判"Monaco 自带"已证伪：该键位属 workbench quick-access 服务，本窗口只装 base/host 两个服务，`gotoLineQuickAccess` 从未注册） | 按 `Ctrl+G` 弹出输入框，输入 `120:5` 跳到 120 行 5 列 | 已完成（待回填提交号） |
 ### L1 标签与导航
 
 | ID | 能力 | VS Code 参照 | 现状 | 验收标准 | 状态 |
@@ -199,7 +199,10 @@
 | B4 | P-09 | `fix(explorer): only the visible tab answers window shortcuts` | explorer vitest |
 | B5 | P-07 | `fix(explorer): keep symbol-jump tabs inside their repository` | explorer vitest |
 | B6 | P-10 G-01..G-10 | `feat(explorer): restore the editor features VS Code has on by default` | typecheck + 人工核对清单 |
-| B7 | P-05 P-06 | 待 Git 三类提交视图落盘后再排 | — |
+| B7 | P-05 P-06 | `fix(explorer): 区分暂存区与工作区差异，git 失败不再伪装成"没有改动"` | typecheck + explorer vitest；`diff-target.test.ts` 7 例 |
+| B8 | G-08 G-09 G-10 | `feat(explorer): 空白字符/行号三态开关与 Ctrl+G 转到行` | typecheck 双端 + explorer vitest 144 例；`goto-line.test.ts` 5 例、prefs 10 例 |
+
+> B6 里 G-08 ~ G-10 当时被列为"待办/待人工核对"（缺文案、误判 `Ctrl+G` 为 Monaco 自带），实际由 B8 补齐。
 
 ## 5. 每批必跑的验证
 
@@ -246,7 +249,7 @@ pnpm run typecheck:web
 
 | 层 | 已完成 | 剩余 |
 |---|---|---|
-| L1 编辑器渲染 | G-01 ~ G-07 | G-08、G-09（要文案）、G-10（待人工核对） |
+| L1 编辑器渲染 | G-01 ~ G-10 | 无 |
 | L1 标签与导航 | 无 | G-11 ~ G-16 |
 | L3 语言与诊断 | 无 | G-17 ~ G-20（G-21 需裁决） |
 | L4 搜索 | 无 | G-22、G-24 ~ G-27（G-23 需裁决） |

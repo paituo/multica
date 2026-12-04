@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ChevronsUpDown, Code, Columns2, Eye, ListTree, Minus, Plus, Rows3, Space, WrapText } from "@multica/ui/icons";
+import { ChevronsUpDown, Code, Columns2, Eye, Hash, ListTree, Minus, Plus, Rows3, Space, WrapText } from "@multica/ui/icons";
 import { fontSizePercent, useExplorerViewPrefs, type DiffLayout } from "@/stores/explorer-view-prefs";
 import type { ExplorerStrings } from "./strings";
 
@@ -17,6 +17,7 @@ export function CodeToolbar({
   layoutToggle,
   previewToggle,
   outlineToggle,
+  textViewToggles,
 }: {
   strings: ExplorerStrings;
   /** Left-hand cluster, e.g. diff hunk navigation. */
@@ -31,6 +32,13 @@ export function CodeToolbar({
   previewToggle?: { previewing: boolean; onChange: (previewing: boolean) => void };
   /** Renders the symbol-picker button. File view only, and only when a symbol source exists. */
   outlineToggle?: { onOpen: () => void };
+  /**
+   * Renders VS Code's two "view" switches — whitespace rendering and the line
+   * number mode. File view only: in a diff the whitespace switch already means
+   * `ignoreTrimWhitespace`, and two buttons with the same icon doing different
+   * things is worse than one.
+   */
+  textViewToggles?: boolean;
 }) {
   const fontSize = useExplorerViewPrefs((state) => state.codeFontSize);
   const zoomCode = useExplorerViewPrefs((state) => state.zoomCode);
@@ -42,6 +50,28 @@ export function CodeToolbar({
   const toggleIgnoreTrimWhitespace = useExplorerViewPrefs((state) => state.toggleIgnoreTrimWhitespace);
   const collapseUnchanged = useExplorerViewPrefs((state) => state.collapseUnchanged);
   const toggleCollapseUnchanged = useExplorerViewPrefs((state) => state.toggleCollapseUnchanged);
+  const renderWhitespace = useExplorerViewPrefs((state) => state.renderWhitespace);
+  const cycleRenderWhitespace = useExplorerViewPrefs((state) => state.cycleRenderWhitespace);
+  const lineNumbers = useExplorerViewPrefs((state) => state.lineNumbers);
+  const cycleLineNumbers = useExplorerViewPrefs((state) => state.cycleLineNumbers);
+
+  /**
+   * The label is the current state, not the command: these are three-state
+   * switches, and a static "whitespace" tooltip would leave the reader guessing
+   * which of the three they are looking at.
+   */
+  const whitespaceLabel =
+    renderWhitespace === "all"
+      ? strings.whitespaceAll
+      : renderWhitespace === "selection"
+        ? strings.whitespaceSelection
+        : strings.whitespaceNone;
+  const lineNumberLabel =
+    lineNumbers === "relative"
+      ? strings.lineNumbersRelative
+      : lineNumbers === "off"
+        ? strings.lineNumbersOff
+        : strings.lineNumbersOn;
 
   return (
     <div className="flex h-8 shrink-0 items-center gap-1 border-b border-border/60 px-2 text-[11px] text-muted-foreground">
@@ -97,6 +127,24 @@ export function CodeToolbar({
         <ToolbarButton label={strings.wordWrap} onClick={toggleWordWrap} pressed={wordWrap}>
           <WrapText className="size-3" aria-hidden="true" />
         </ToolbarButton>
+        {textViewToggles && (
+          <>
+            <ToolbarButton
+              label={whitespaceLabel}
+              onClick={cycleRenderWhitespace}
+              pressed={renderWhitespace !== "none"}
+            >
+              <Space className="size-3" aria-hidden="true" />
+            </ToolbarButton>
+            <ToolbarButton
+              label={lineNumberLabel}
+              onClick={cycleLineNumbers}
+              pressed={lineNumbers === "on"}
+            >
+              <Hash className="size-3" aria-hidden="true" />
+            </ToolbarButton>
+          </>
+        )}
         {layoutToggle && (
           <>
             <ToolbarButton

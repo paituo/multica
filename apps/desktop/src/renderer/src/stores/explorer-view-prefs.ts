@@ -18,6 +18,19 @@ export const DEFAULT_CODE_FONT_SIZE = 12;
 export type ChangesViewMode = "list" | "tree";
 
 /**
+ * VS Code's three `renderWhitespace` states. `selection` is its default, and
+ * the reason it is not `none`: a file that mixes tabs and spaces is
+ * unreadable until you can see which is which.
+ */
+export type WhitespaceMode = "none" | "selection" | "all";
+
+/**
+ * `editor.lineNumbers`. `relative` is what VS Code's vim users live in, and it
+ * is the one mode that makes `12j`-style motion possible.
+ */
+export type LineNumberMode = "on" | "relative" | "off";
+
+/**
  * Diff presentation, mirroring VS Code's diff editor: side-by-side is the
  * default there and inline is the fallback when the editor is too narrow.
  */
@@ -75,6 +88,13 @@ type Stored = {
   showUntracked: boolean;
   /** Width of the file/changes sidebar, in CSS pixels. */
   sidebarWidth: number;
+  /**
+   * `editor.renderWhitespace`. Was missing entirely, so a file indented with
+   * tabs looked identical to one indented with spaces.
+   */
+  renderWhitespace: WhitespaceMode;
+  /** `editor.lineNumbers`. */
+  lineNumbers: LineNumberMode;
 };
 
 const STORAGE_KEY = "multica_explorer_view_prefs";
@@ -89,11 +109,21 @@ const DEFAULTS: Stored = {
   markdownPreview: false,
   showUntracked: true,
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+  renderWhitespace: "selection",
+  lineNumbers: "on",
 };
 
 export function clampFontSize(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_CODE_FONT_SIZE;
   return Math.min(MAX_CODE_FONT_SIZE, Math.max(MIN_CODE_FONT_SIZE, Math.round(value)));
+}
+
+function isWhitespaceMode(value: unknown): value is WhitespaceMode {
+  return value === "none" || value === "selection" || value === "all";
+}
+
+function isLineNumberMode(value: unknown): value is LineNumberMode {
+  return value === "on" || value === "relative" || value === "off";
 }
 
 export function readViewPrefs(): Stored {
@@ -123,6 +153,10 @@ export function readViewPrefs(): Stored {
       sidebarWidth: clampSidebarWidth(
         typeof parsed.sidebarWidth === "number" ? parsed.sidebarWidth : DEFAULTS.sidebarWidth,
       ),
+      renderWhitespace: isWhitespaceMode(parsed.renderWhitespace)
+        ? parsed.renderWhitespace
+        : DEFAULTS.renderWhitespace,
+      lineNumbers: isLineNumberMode(parsed.lineNumbers) ? parsed.lineNumbers : DEFAULTS.lineNumbers,
     };
   } catch {
     return { ...DEFAULTS };
@@ -157,6 +191,12 @@ type ExplorerViewPrefsState = Stored & {
   toggleShowUntracked: () => void;
   setSidebarWidth: (width: number) => void;
   resetSidebarWidth: () => void;
+  setRenderWhitespace: (mode: WhitespaceMode) => void;
+  /** `none → selection → all → none`, the order VS Code's menu lists them in. */
+  cycleRenderWhitespace: () => void;
+  setLineNumbers: (mode: LineNumberMode) => void;
+  /** `on → relative → off → on`. */
+  cycleLineNumbers: () => void;
 };
 
 const initial = readViewPrefs();
@@ -219,6 +259,28 @@ export const useExplorerViewPrefs = create<ExplorerViewPrefsState>((set, get) =>
     writeViewPrefs({ ...get(), sidebarWidth });
   },
   resetSidebarWidth: () => get().setSidebarWidth(DEFAULT_SIDEBAR_WIDTH),
+  setRenderWhitespace: (renderWhitespace) => {
+    if (renderWhitespace === get().renderWhitespace) return;
+    set({ renderWhitespace });
+    writeViewPrefs({ ...get(), renderWhitespace });
+  },
+  cycleRenderWhitespace: () => {
+    const order: WhitespaceMode[] = ["none", "selection", "all"];
+    const next = order[(order.indexOf(get().renderWhitespace) + 1) % order.length];
+    // `order` is exhaustive, so `next` is always defined; the fallback keeps
+    // `noUncheckedIndexedAccess` happy without a cast.
+    get().setRenderWhitespace(next ?? "selection");
+  },
+  setLineNumbers: (lineNumbers) => {
+    if (lineNumbers === get().lineNumbers) return;
+    set({ lineNumbers });
+    writeViewPrefs({ ...get(), lineNumbers });
+  },
+  cycleLineNumbers: () => {
+    const order: LineNumberMode[] = ["on", "relative", "off"];
+    const next = order[(order.indexOf(get().lineNumbers) + 1) % order.length];
+    get().setLineNumbers(next ?? "on");
+  },
 }));
 
 /** Percentage shown in the toolbar; 12 px is the reference size. */
