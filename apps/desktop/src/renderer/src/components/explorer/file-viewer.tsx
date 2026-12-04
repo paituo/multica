@@ -116,6 +116,16 @@ export function FileViewer({
   const previewRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const modelRef = useRef<monaco.editor.ITextModel | null>(null);
+  /**
+   * The model this viewer created, as opposed to one it borrowed.
+   *
+   * A `file://` URI is unique per file, so two tabs can end up pointing at the
+   * same model (a file reached from the tree and from a search hit in another
+   * repository section). Monaco allows that — one model, several views — but
+   * only its creator may dispose it; disposing a borrowed model blanks the
+   * other tab.
+   */
+  const ownedRef = useRef<monaco.editor.ITextModel | null>(null);
   const modelSeq = useRef(0);
   /**
    * The model on screen, mirrored into state. The symbol request has to re-run
@@ -312,14 +322,24 @@ export function FileViewer({
     return () => {
       editor.dispose();
       editorRef.current = null;
-      modelRef.current?.dispose();
+      // Only what this viewer created may be released; a model borrowed from
+      // another tab has to outlive it.
+      ownedRef.current?.dispose();
+      ownedRef.current = null;
       modelRef.current = null;
       setActiveModel(null);
     };
   }, [hasText, monacoReady]);
 
-  // A fresh model per document — the URI has to differ, and the old model must
-  // stay the editor's until the swap has happened.
+  // The document on screen, re-read into the model it already has.
+  //
+  // This used to call `createModel` on every refresh. Monaco refuses a second
+  // model for the same URI ("Cannot add model because it already exists"), so
+  // every focus-regain re-read threw — and the throw happened *after* the new
+  // text had been read, which is why the failure only showed up as a stale
+  // document plus a console error. Refreshing is also not "open another file":
+  // the reader keeps their scroll position, their find query and any folded
+  // ranges, which an edit in place preserves and a new model does not.
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || text === null) return;
@@ -332,15 +352,32 @@ export function FileViewer({
     const uri = absolutePath
       ? monaco.Uri.file(absolutePath)
       : monaco.Uri.parse(`inmemory://v/${seq}/${encodeURIComponent(baseName(path))}`);
-    const model = monaco.editor.createModel(text, language, uri);
-    const previous = modelRef.current;
-    // Regaining focus re-reads the file (D13); the reader should not be thrown
-    // back to line 1 because an agent touched the file they are reading.
+    const current = modelRef.current;
+    const sameDocument = current !== null && current.uri.toString() === uri.toString();
+    // Another tab's model for the same file: share it rather than throwing.
+    const borrowed = sameDocument ? null : monaco.editor.getModel(uri);
+
+    let model: monaco.editor.ITextModel;
+    if (sameDocument) {
+      model = current;
+    } else if (borrowed) {
+      model = borrowed;
+    } else {
+      model = monaco.editor.createModel(text, language, uri);
+    }
+    // `applyEdits`, not `setValue`: the latter resets the scroll position and
+    // the undo stack, which is exactly the state a silent refresh must keep.
+    if (model.getValue() !== text) {
+      model.applyEdits([{ range: model.getFullModelRange(), text }]);
+    }
+
     const scrollTop = editor.getScrollTop();
-    editor.setModel(model);
+    if (!sameDocument) editor.setModel(model);
     modelRef.current = model;
-    previous?.dispose();
-    if (previous) editor.setScrollTop(scrollTop);
+    if (!sameDocument) ownedRef.current = borrowed ? null : model;
+    // Leaving the model this viewer created: now nobody owns it but us.
+    if (current && current !== model && ownedRef.current !== current) current.dispose();
+    if (current && current !== model) editor.setScrollTop(scrollTop);
     setActiveModel(model);
     setCaretLine((editor.getPosition()?.lineNumber ?? 1) - 1);
   }, [text, language, path, monacoReady, absolutePath]);
@@ -447,6 +484,20 @@ export function FileViewer({
   }, [monacoReady, servicesGo, target, repoId, absolutePath]);
 
   const outline = useDocumentSymbols(connection, activeModel, servicesGo && lspState === "ready");
+  /**
+   * A refresh now edits the model in place (see above), so the model identity
+   * no longer changes and `useDocumentSymbols` would keep the tree of the
+   * previous text. Re-asking on a content change restores what a model swap
+   * used to do for free.
+   */
+  const lastOutlineText = useRef<string | null>(null);
+  const reloadSymbols = outline.reload;
+  useEffect(() => {
+    if (text === null) return;
+    const changed = lastOutlineText.current !== null && lastOutlineText.current !== text;
+    lastOutlineText.current = text;
+    if (changed) reloadSymbols();
+  }, [text, reloadSymbols]);
   /**
    * Nothing from the server: scan the text instead.
    *
@@ -680,6 +731,42 @@ export function FileViewer({
     };
   }, [connection, locationsFor]);
 
+  /**
+   * Folding keybindings, the four VS Code chords.
+   *
+   * Monaco's standalone build ships the folding *commands* but none of VS
+   * Code's *keybindings* — those live in VS Code's keybinding service, which is
+   * not part of the editor API. `addCommand` binds them without adding rows to
+   * any menu, which is what VS Code does too: folding is keyboard-only there.
+   */
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !monacoReady) return;
+    const chords: Array<[number, string]> = [
+      [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.BracketLeft, "editor.fold"],
+      [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.BracketRight, "editor.unfold"],
+      [
+        monaco.KeyMod.chord(
+          monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK,
+          monaco.KeyMod.CtrlCmd | monaco.KeyCode.Digit0,
+        ),
+        "editor.foldAll",
+      ],
+      [
+        monaco.KeyMod.chord(
+          monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK,
+          monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyJ,
+        ),
+        "editor.unfoldAll",
+      ],
+    ];
+    for (const [keys, command] of chords) {
+      editor.addCommand(keys, () => {
+        void editor.getAction(command)?.run();
+      });
+    }
+  }, [monacoReady]);
+
   // Options are pushed, never re-created: `updateOptions` keeps the scroll
   // position and the find widget alive. This also covers the case where the
   // editor was created after the preference was already changed.
@@ -710,8 +797,12 @@ export function FileViewer({
 
   // VS Code's `Ctrl+Shift+O` ("Go to symbol in editor"): the same dropdown the
   // breadcrumb row opens.
+  //
+  // `visible` is part of the contract, not a detail: every open tab stays
+  // mounted and only toggles `hidden`, so without it one keystroke opens one
+  // picker per open tab — five tabs, five overlays.
   useEffect(() => {
-    if (!hasText || previewing) return;
+    if (!visible || !hasText || previewing) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
       if (event.key.toLowerCase() !== "o") return;
@@ -720,11 +811,11 @@ export function FileViewer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasText, previewing]);
+  }, [visible, hasText, previewing]);
 
   // VS Code's "open preview to the side"; here it flips the same pane.
   useEffect(() => {
-    if (!isMarkdown) return;
+    if (!visible || !isMarkdown) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
       if (event.key.toLowerCase() !== "v") return;
@@ -733,16 +824,17 @@ export function FileViewer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isMarkdown, setPreview]);
+  }, [visible, isMarkdown, setPreview]);
 
   /**
    * `Ctrl+F` over the preview.
    *
    * Only intercepted while the preview is the visible surface — in the source
-   * view the key still belongs to Monaco's own find widget.
+   * view the key still belongs to Monaco's own find widget, and in a background
+   * tab it belongs to nobody.
    */
   useEffect(() => {
-    if (!previewing) return;
+    if (!visible || !previewing) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
@@ -756,7 +848,7 @@ export function FileViewer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [previewing, findOpen]);
+  }, [visible, previewing, findOpen]);
 
   /** Absolute on disk: an external tab already holds it, an in-tree one asks. */
   const copyAbsolutePath = useCallback(async () => {
