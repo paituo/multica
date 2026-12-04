@@ -117,20 +117,43 @@ describe("submit shortcut matching", () => {
     ).toBe(false);
   });
 
-  it("only remaps Shift+Enter when plain Enter is Send", () => {
+  it("remaps Shift+Enter and the primary modifier + Enter when plain Enter is Send", () => {
+    const plainEnter = createShortcutChord("Enter");
+    expect(
+      shouldReplayNativeEnter(event("Enter", { shiftKey: true }), plainEnter, false),
+    ).toBe(true);
+    expect(
+      shouldReplayNativeEnter(event("Enter", { ctrlKey: true }), plainEnter, false),
+    ).toBe(true);
+    // Historical exclusions survive: no chord with extra modifiers.
     expect(
       shouldReplayNativeEnter(
-        event("Enter", { shiftKey: true }),
-        createShortcutChord("Enter"),
+        event("Enter", { ctrlKey: true, shiftKey: true }),
+        plainEnter,
         false,
       ),
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      shouldReplayNativeEnter(event("Enter", { altKey: true }), plainEnter, false),
+    ).toBe(false);
+    // Only applies when Send is the bare Enter chord.
     expect(
       shouldReplayNativeEnter(
         event("Enter", { shiftKey: true }),
         createShortcutChord("Enter", { primary: true }),
         false,
       ),
+    ).toBe(false);
+  });
+
+  it("uses Cmd+Enter as the primary alias on macOS", () => {
+    configureShortcutPlatform("macos");
+    const plainEnter = createShortcutChord("Enter");
+    expect(
+      shouldReplayNativeEnter(event("Enter", { metaKey: true }), plainEnter, false),
+    ).toBe(true);
+    expect(
+      shouldReplayNativeEnter(event("Enter", { ctrlKey: true }), plainEnter, false),
     ).toBe(false);
   });
 });
@@ -234,6 +257,77 @@ describe("Send = Enter editor behavior", () => {
     expect(submitCount).toBe(1);
     expect(press(editor, event("Enter", { shiftKey: true }))).toBe(true);
     expect(editor.state.doc.firstChild?.textContent).toBe("line\n");
+  });
+
+  describe.each([
+    { label: "Ctrl+Enter", platform: "windows" as const, modifiers: { ctrlKey: true } },
+    { label: "Cmd+Enter", platform: "macos" as const, modifiers: { metaKey: true } },
+  ])("$label as the paragraph alias", ({ platform, modifiers }) => {
+    beforeEach(() => {
+      configureShortcutPlatform(platform);
+      useShortcutStore.getState().setShortcut("send", createShortcutChord("Enter"));
+    });
+
+    it("inserts a paragraph without submitting", () => {
+      let submitCount = 0;
+      const editor = makeEditor("hello", () => { submitCount += 1; });
+      editors.push(editor);
+      editor.commands.focus("end");
+
+      expect(press(editor, event("Enter", modifiers))).toBe(true);
+      expect(submitCount).toBe(0);
+      expect(editor.state.doc.childCount).toBe(2);
+      let hasHardBreak = false;
+      editor.state.doc.descendants((node) => {
+        if (node.type.name === "hardBreak") hasHardBreak = true;
+      });
+      expect(hasHardBreak).toBe(false);
+    });
+
+    it("continues list items", () => {
+      let submitCount = 0;
+      const editor = makeEditor(
+        {
+          type: "doc",
+          content: [{
+            type: "bulletList",
+            content: [{
+              type: "listItem",
+              content: [{ type: "paragraph", content: [{ type: "text", text: "one" }] }],
+            }],
+          }],
+        },
+        () => { submitCount += 1; },
+      );
+      editors.push(editor);
+      editor.commands.focus("end");
+
+      expect(press(editor, event("Enter", modifiers))).toBe(true);
+      expect(submitCount).toBe(0);
+      expect(editor.state.doc.firstChild?.childCount).toBe(2);
+    });
+
+    it("inserts a code-block newline instead of exiting the block", () => {
+      let submitCount = 0;
+      const editor = makeEditor(
+        {
+          type: "doc",
+          content: [{
+            type: "codeBlock",
+            attrs: { language: null },
+            content: [{ type: "text", text: "line" }],
+          }],
+        },
+        () => { submitCount += 1; },
+      );
+      editors.push(editor);
+      editor.commands.focus("end");
+
+      expect(press(editor, event("Enter", modifiers))).toBe(true);
+      expect(submitCount).toBe(0);
+      expect(editor.state.doc.firstChild?.type.name).toBe("codeBlock");
+      expect(editor.state.doc.firstChild?.textContent).toBe("line\n");
+    });
   });
 });
 

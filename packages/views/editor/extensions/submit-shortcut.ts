@@ -29,21 +29,30 @@ export function shouldHandleSubmitShortcut(
  * behavior instead of Tiptap's normal hard-break behavior. Replaying the
  * editor's Enter keymap preserves paragraphs, patched list exit/continuation,
  * code-block newlines, and open suggestion pickers.
+ *
+ * The platform primary modifier (Ctrl on Windows/Linux, Cmd on macOS) is an
+ * accepted alias: muscle memory from other chat apps reaches for it, and
+ * without the replay it would fall through to ProseMirror's `Mod-Enter`
+ * (exitCode), which exits a code block instead of inserting a newline.
+ * Ctrl+Shift+Enter stays unmatched so the historical exclusion is preserved.
  */
 export function shouldReplayNativeEnter(
   event: KeyboardEvent,
   configuredShortcut: ShortcutChord | null,
   composing: boolean,
 ): boolean {
+  if (
+    composing ||
+    isImeComposing(event) ||
+    !isPlainShortcut(configuredShortcut, "Enter") ||
+    event.key !== "Enter" ||
+    event.altKey
+  ) {
+    return false;
+  }
   return (
-    !composing &&
-    !isImeComposing(event) &&
-    isPlainShortcut(configuredShortcut, "Enter") &&
-    event.key === "Enter" &&
-    event.shiftKey &&
-    !event.metaKey &&
-    !event.ctrlKey &&
-    !event.altKey
+    (event.shiftKey && !event.metaKey && !event.ctrlKey) ||
+    shortcutMatchesEvent(createShortcutChord("Enter", { primary: true }), event)
   );
 }
 
