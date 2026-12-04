@@ -31,6 +31,18 @@ export const EXPLORER_COMMIT_FILES_CHANNEL = "explorer:commit-files";
 export const EXPLORER_REPOS_CHANNEL = "explorer:repos";
 export const EXPLORER_SEARCH_CHANNEL = "explorer:search";
 /**
+ * Live progress for one running search, and the switch that stops it.
+ *
+ * A search over a large checkout used to be one blocking call with no evidence
+ * that anything was happening and no way out of it. Progress is pushed on its
+ * own channel keyed by `requestId` — several repositories are searched at once
+ * in a multi-repo task, so a bare channel would mix four streams together — and
+ * cancelling is a separate invoke so the panel can stop one of them without
+ * disturbing the others.
+ */
+export const EXPLORER_SEARCH_PROGRESS_CHANNEL = "explorer:search-progress";
+export const EXPLORER_SEARCH_CANCEL_CHANNEL = "explorer:search-cancel";
+/**
  * Absolute on-disk path of one file, and its reveal in the OS file manager.
  *
  * Both exist for the tab context menu: "copy path" needs the absolute form,
@@ -302,6 +314,21 @@ export type ExplorerApi = {
     query: string,
     options?: ExplorerSearchOptions,
   ) => Promise<ExplorerResult<ExplorerSearchResult>>;
+  /**
+   * Subscribe to live progress for running searches. Returns the unsubscribe.
+   *
+   * One listener serves every concurrent search; the ticks carry their own
+   * `requestId`, so the panel can ignore the repositories it did not ask for.
+   */
+  onSearchProgress: (listener: (progress: ExplorerSearchProgress) => void) => () => void;
+  /**
+   * Stop one running search and keep whatever it already found.
+   *
+   * Keyed by `requestId` rather than by repository: a multi-repo task has
+   * several searches in flight and "cancel" in the UI means the one the reader
+   * is watching.
+   */
+  cancelSearch: (requestId: string) => Promise<ExplorerResult<{ cancelled: boolean }>>;
   /** Absolute on-disk path of one file, for the copy-path commands. */
   absolutePath: (
     target: ExplorerTarget,
@@ -445,7 +472,50 @@ export type ExplorerSearchOptions = {
   regex?: boolean;
   include?: string;
   exclude?: string;
+  /**
+   * Restrict the search to exactly these repository-relative paths, which is
+   * what the sidebar's "仅选中项" switch means. Ignored when empty — an empty
+   * selection must not turn into "search nothing".
+   */
+  files?: string[];
+  /**
+   * Correlates progress events and the cancel call with this one request.
+   * Opaque to the main process; the renderer mints it.
+   */
+  requestId?: string;
 } & ExplorerRepoOptions;
+
+/**
+ * One progress tick for a running search.
+ *
+ * `scanned` is 0 until the search finishes: ripgrep reports the number of files
+ * it searched only in its closing summary — files it skipped produce no event
+ * at all — so inventing a live count would mean inventing a number. What *is*
+ * known live is how many files matched and how many matches were found, and
+ * those are what the panel shows while the search runs.
+ */
+export type ExplorerSearchProgress = {
+  requestId: string;
+  /** Files that produced at least one match so far. */
+  files: number;
+  /** Matches found so far. */
+  matches: number;
+  /** Files actually searched; 0 while running, exact once `done`. */
+  scanned: number;
+  /** Milliseconds since the search started. */
+  elapsedMs: number;
+  /**
+   * Files finished since the previous tick, in the same shape the response
+   * uses, so the panel can render them before the search ends.
+   *
+   * Only ripgrep produces batches — the Node walker reports at the end — and a
+   * file appears in exactly one batch, so appending is enough. The response
+   * that follows is authoritative and replaces whatever was streamed.
+   */
+  batch?: ExplorerSearchFile[];
+  /** True once no further progress will arrive. */
+  done: boolean;
+};
 
 /** One occurrence inside a line. Columns are 1-based, in UTF-16 units. */
 export type ExplorerSearchMatch = {
@@ -469,6 +539,14 @@ export type ExplorerSearchResult = {
   files: ExplorerSearchFile[];
   /** Files whose contents were actually read. */
   scanned: number;
+  /**
+   * Which backend ran. `ripgrep` is the fast path; `node` is the built-in walk
+   * used when no `rg` binary is resolvable. Reported rather than inferred so a
+   * "why is search slow here" question has an answer without a log file.
+   */
+  engine: "ripgrep" | "node";
+  /** True when the reader stopped the search before it finished. */
+  cancelled: boolean;
   /**
    * What stopped the walk early, when something did. `null` means the whole
    * repository was searched and the counts are complete.

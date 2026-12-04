@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -11,10 +11,22 @@ import {
 } from "@multica/ui/icons";
 import type {
   ExplorerRepoEntry,
+  ExplorerSearchFile,
   ExplorerSearchResult,
+  ExplorerSearchProgress,
   ExplorerTarget,
 } from "../../../../shared/explorer-api";
 import type { ExplorerStrings } from "./strings";
+import {
+  nextSearchSortMode,
+  sortSearchFiles,
+  formatElapsed,
+  fillTemplate,
+  scopedFiles,
+  type SearchScope,
+  type SearchSortMode,
+} from "./search-results";
+import { pushSearchHistory, readSearchHistory, stepHistoryIndex, writeSearchHistory } from "./search-history";
 
 /**
  * The Search view: VS Code's magnifier, one-for-one where it matters.
@@ -30,32 +42,54 @@ import type { ExplorerStrings } from "./strings";
  * repository and the sections are merged. With a single repository the header
  * is omitted, matching the file and source-control panels.
  *
+ * Three things this panel does that are about *time*, not layout:
+ *
+ * - results stream in. The main process runs ripgrep and forwards finished
+ *   files as it goes, so a large repository fills the list while the disk is
+ *   still being read instead of showing a spinner and then everything at once.
+ * - the run is interruptible. One request id per repository, one cancel call:
+ *   stopping keeps whatever was already found, because a partial answer to "is
+ *   this string anywhere in here" is still an answer.
+ * - the box remembers. Terms go into a newest-first list offered on focus.
+ *
  * No replace box. Replacing writes to the working tree, which is a destructive
  * edit this window deliberately does not perform — the IPC channel is read-only
  * by construction. Adding it is a separate decision, not a UI omission.
  */
 
-type RepoResult = {
+/** One repository's section, live or final. */
+type RepoSection = {
   repoId: string;
   label: string;
-  result: ExplorerSearchResult;
+  files: ExplorerSearchFile[];
+  /** Set only when the final result was cut short, or `cancelled`. */
+  notice: ExplorerSearchResult["limitHit"] | "cancelled" | null;
+  /** Which backend answered; null while the section is still streaming. */
+  engine: ExplorerSearchResult["engine"] | null;
+  /** True while files are still arriving for this repository. */
+  live: boolean;
 };
 
 type SearchState =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "ready"; repos: RepoResult[] }
+  | { status: "streaming"; repos: RepoSection[] }
+  | { status: "ready"; repos: RepoSection[] }
   | { status: "error"; message: string };
 
 const DEBOUNCE_MS = 250;
 /** Matches rendered per file before the row collapses into a "and N more". */
 const VISIBLE_MATCHES_PER_FILE = 20;
 
+/** Request ids only have to be unique within a session. */
+let requestSeq = 0;
+
 export function SearchPanel({
   target,
   repos,
   pending,
   error,
+  selection,
   onOpenMatch,
   strings,
 }: {
@@ -65,6 +99,11 @@ export function SearchPanel({
   pending: boolean;
   /** Set when the repository list itself could not be read. */
   error: string | null;
+  /**
+   * The file the reader is looking at, for the "仅选中项" scope. Null when the
+   * active tab is not a file (a diff, a commit, nothing at all).
+   */
+  selection?: { repoId: string; path: string } | null;
   onOpenMatch: (repoId: string, path: string, line: number, column: number) => void;
   strings: ExplorerStrings;
 }) {
@@ -75,25 +114,90 @@ export function SearchPanel({
   const [showOptions, setShowOptions] = useState(false);
   const [include, setInclude] = useState("");
   const [exclude, setExclude] = useState("");
+  const [scope, setScope] = useState<SearchScope>("workspace");
+  const [sortMode, setSortMode] = useState<SearchSortMode>("path");
   const [state, setState] = useState<SearchState>({ status: "idle" });
+  const [history, setHistory] = useState<string[]>(() => readSearchHistory());
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const [progress, setProgress] = useState<{ files: number; matches: number; elapsedMs: number } | null>(
+    null,
+  );
   /** Collapsed file groups, by `repoId:path`. Everything starts open. */
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
 
   const term = query.trim();
+  const scoped = scope === "selection" && selection !== null;
+  /**
+   * The scope switch is only meaningful with something selected. Turning it on
+   * with nothing selected would produce an empty result set that looks like a
+   * broken search, so the switch refuses instead of pretending.
+   */
+  const scopeAvailable = selection !== null;
+
+  /**
+   * The search effect closes over this to cancel what it started. A stable ref
+   * rather than state: writing state here would re-run the effect that owns it.
+   */
+  const inFlight = useRef<string[]>([]);
 
   useEffect(() => {
     if (!term) {
       setState({ status: "idle" });
+      setProgress(null);
       return;
     }
     if (repos === null) return;
 
     let cancelled = false;
+    const streamed = new Map<string, ExplorerSearchFile[]>();
+    const byRequest = new Map<string, string>();
     setState({ status: "loading" });
+    setProgress(null);
+
+    const unsubscribe = window.desktopAPI.explorer.onSearchProgress?.((tick: ExplorerSearchProgress) => {
+      if (cancelled) return;
+      const repoId = byRequest.get(tick.requestId);
+      if (!repoId) return;
+      const repo = repos.find((item) => item.id === repoId);
+      if (!repo) return;
+
+      if (tick.batch && tick.batch.length > 0) {
+        const list = streamed.get(repoId) ?? [];
+        list.push(...tick.batch);
+        streamed.set(repoId, list);
+        setState({
+          status: "streaming",
+          repos: [...streamed.entries()].map(([id, files]) => ({
+            repoId: id,
+            label: repos.find((item) => item.id === id)?.label ?? id,
+            files,
+            notice: null,
+            engine: null,
+            live: true,
+          })),
+        });
+      }
+      // Aggregate across repositories: the reader asked one question, and four
+      // partial counters would be four numbers to add up by hand.
+      setProgress({ files: tick.files, matches: tick.matches, elapsedMs: tick.elapsedMs });
+    });
+
     const timer = setTimeout(() => {
+      inFlight.current = repos.map(() => `search-${(requestSeq += 1)}`);
+      repos.forEach((repo, index) => byRequest.set(inFlight.current[index] ?? "", repo.id));
+
+      // Recorded here, not on keystroke: `history` should hold terms that were
+      // actually searched, and the debounce is what decides that.
+      setHistory((previous) => {
+        const next = pushSearchHistory(previous, term);
+        writeSearchHistory(next);
+        return next;
+      });
+
       void (async () => {
         const results = await Promise.all(
-          repos.map(async (repo): Promise<RepoResult | null> => {
+          repos.map(async (repo, index): Promise<RepoSection | null> => {
             const response = await window.desktopAPI.explorer.search(target, term, {
               repoId: repo.id,
               matchCase,
@@ -101,9 +205,18 @@ export function SearchPanel({
               regex,
               include: include.trim() || undefined,
               exclude: exclude.trim() || undefined,
+              files: scopedFiles(scope, repo.id, selection ?? null),
+              requestId: inFlight.current[index],
             });
             if (response.ok) {
-              return { repoId: repo.id, label: repo.label, result: response };
+              return {
+                repoId: repo.id,
+                label: repo.label,
+                files: sortSearchFiles(response.files, sortMode),
+                notice: response.cancelled ? "cancelled" : response.limitHit,
+                engine: response.engine,
+                live: false,
+              };
             }
             // A bad pattern fails for every repository at once; surfacing it per
             // section would print the same sentence ten times.
@@ -114,7 +227,7 @@ export function SearchPanel({
         if (cancelled) return;
         setState({
           status: "ready",
-          repos: results.filter((item): item is RepoResult => item !== null),
+          repos: results.filter((item): item is RepoSection => item !== null),
         });
       })().catch(() => {
         if (!cancelled) setState({ status: "error", message: strings.searchInvalidQuery });
@@ -124,23 +237,45 @@ export function SearchPanel({
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      unsubscribe?.();
+      // A search whose result nobody will read is a process nobody needs: stop
+      // it instead of letting a 40 000-file scan finish in the background.
+      for (const requestId of inFlight.current) {
+        void window.desktopAPI.explorer.cancelSearch?.(requestId);
+      }
+      inFlight.current = [];
     };
-  }, [target, repos, term, matchCase, wholeWord, regex, include, exclude, strings.searchInvalidQuery]);
+  }, [
+    target,
+    repos,
+    term,
+    matchCase,
+    wholeWord,
+    regex,
+    include,
+    exclude,
+    scope,
+    sortMode,
+    selection,
+    strings.searchInvalidQuery,
+  ]);
+
+  const cancel = useCallback(() => {
+    for (const requestId of inFlight.current) {
+      void window.desktopAPI.explorer.cancelSearch?.(requestId);
+    }
+  }, []);
 
   if (error) return <p className="px-3 py-4 text-body text-muted-foreground">{error}</p>;
 
-  const totalMatches =
-    state.status === "ready"
-      ? state.repos.reduce(
-          (sum, item) => sum + item.result.files.reduce((count, file) => count + file.totalMatches, 0),
-          0,
-        )
-      : 0;
-  const totalFiles =
-    state.status === "ready"
-      ? state.repos.reduce((sum, item) => sum + item.result.files.length, 0)
-      : 0;
+  const sections = state.status === "ready" || state.status === "streaming" ? state.repos : [];
+  const totalMatches = sections.reduce(
+    (sum, item) => sum + item.files.reduce((count, file) => count + file.totalMatches, 0),
+    0,
+  );
+  const totalFiles = sections.reduce((sum, item) => sum + item.files.length, 0);
   const showRepoHeaders = (repos?.length ?? 0) > 1;
+  const running = state.status === "loading" || state.status === "streaming";
 
   const toggleFile = (key: string) => {
     setCollapsed((previous) => {
@@ -151,14 +286,60 @@ export function SearchPanel({
     });
   };
 
+  const acceptHistory = (value: string) => {
+    setQuery(value);
+    setHistoryIndex(-1);
+    setHistoryOpen(false);
+  };
+
+  const historyVisible = historyOpen && history.length > 0;
+  const highlight = historyIndex >= 0 && historyIndex < history.length ? historyIndex : -1;
+
+  const onQueryKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (historyVisible && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      setHistoryIndex((index) =>
+        stepHistoryIndex(index, event.key === "ArrowDown" ? 1 : -1, history.length),
+      );
+      return;
+    }
+    if (historyVisible && event.key === "Escape") {
+      event.preventDefault();
+      setHistoryOpen(false);
+      setHistoryIndex(-1);
+      return;
+    }
+    if (event.key === "Enter") {
+      // Enter takes the highlighted suggestion when there is one; otherwise it
+      // re-runs immediately instead of waiting out the debounce.
+      const picked = highlight >= 0 ? history[highlight] : undefined;
+      setHistoryOpen(false);
+      setHistoryIndex(-1);
+      if (picked !== undefined && picked !== query) {
+        setQuery(picked);
+        return;
+      }
+      event.currentTarget.blur();
+    }
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-2 pt-1">
-        <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-input bg-background px-1.5 focus-within:ring-1 focus-within:ring-ring">
+        <div className="relative flex min-w-0 flex-1 items-center gap-1 rounded-md border border-input bg-background px-1.5 focus-within:ring-1 focus-within:ring-ring">
           <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <input
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setHistoryIndex(-1);
+            }}
+            onFocus={() => setHistoryOpen(true)}
+            // A blur hides the list, but only after the click that picks an
+            // entry has been handled — hence the timeout rather than a plain
+            // `setHistoryOpen(false)`.
+            onBlur={() => setTimeout(() => setHistoryOpen(false), 120)}
+            onKeyDown={onQueryKeyDown}
             placeholder={strings.searchPlaceholder}
             aria-label={strings.search}
             spellCheck={false}
@@ -167,10 +348,6 @@ export function SearchPanel({
             // query, so the box takes focus.
             autoFocus
             className="min-w-0 flex-1 bg-transparent py-1 text-[12px] outline-none placeholder:text-muted-foreground"
-            // Enter re-runs immediately instead of waiting out the debounce.
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
           />
           {query.length > 0 && (
             <button
@@ -182,6 +359,37 @@ export function SearchPanel({
             >
               <X className="size-3" aria-hidden="true" />
             </button>
+          )}
+          {historyVisible && (
+            <ul
+              className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-auto rounded-md border border-input bg-popover py-1 shadow-md"
+              role="listbox"
+              aria-label={strings.searchHistory}
+              data-explorer-search-history=""
+            >
+              {history.map((item, index) => (
+                <li key={item}>
+                  <button
+                    type="button"
+                    // `onMouseDown` beats the input's blur, so the pick lands
+                    // before the list is hidden.
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      acceptHistory(item);
+                    }}
+                    role="option"
+                    aria-selected={index === highlight}
+                    className={[
+                      "flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px]",
+                      index === highlight ? "bg-accent text-foreground" : "hover:bg-accent/60",
+                    ].join(" ")}
+                  >
+                    <Search className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{item}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
           )}
         </div>
         <button
@@ -213,7 +421,27 @@ export function SearchPanel({
         <FlagButton active={regex} label={strings.searchRegex} onClick={() => setRegex((v) => !v)}>
           {".*"}
         </FlagButton>
-        {state.status === "ready" && (
+        <button
+          type="button"
+          onClick={() => {
+            if (!scopeAvailable) return;
+            setScope((value) => (value === "workspace" ? "selection" : "workspace"));
+          }}
+          aria-pressed={scoped}
+          aria-label={scoped ? strings.searchScopeFile : strings.searchScopeAll}
+          title={scopeAvailable ? undefined : strings.searchScopeEmpty}
+          disabled={!scopeAvailable}
+          className={[
+            "ml-1 rounded px-1 py-0.5 text-[10px] font-medium leading-4 transition-colors",
+            scoped
+              ? "bg-primary/15 text-primary ring-1 ring-primary/40"
+              : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            scopeAvailable ? "" : "cursor-not-allowed opacity-40",
+          ].join(" ")}
+        >
+          {scoped ? strings.searchScopeFile : strings.searchScopeAll}
+        </button>
+        {(state.status === "ready" || state.status === "streaming") && (
           <span className="ml-auto shrink-0 pl-2 text-[11px] tabular-nums text-muted-foreground">
             {totalMatches} {strings.searchResultsUnit} · {totalFiles} {strings.searchFilesUnit}
           </span>
@@ -237,6 +465,34 @@ export function SearchPanel({
         </div>
       )}
 
+      {running && (
+        <div className="mt-1 flex items-center gap-2 px-2 text-[11px] text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate tabular-nums" data-explorer-search-progress="">
+            {strings.searching}
+            {progress && (
+              <>
+                {" · "}
+                {fillTemplate(strings.searchProgress, {
+                  files: progress.files,
+                  ms: formatElapsed(progress.elapsedMs),
+                })}
+                {" · "}
+                {progress.matches} {strings.searchResultsUnit}
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={cancel}
+            aria-label={strings.searchCancel}
+            title={strings.searchCancel}
+            className="shrink-0 rounded p-0.5 hover:bg-accent hover:text-foreground"
+          >
+            <X className="size-3" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       <div className="mt-1 flex items-center gap-0.5 px-2">
         <button
           type="button"
@@ -256,6 +512,21 @@ export function SearchPanel({
         >
           <ListChevronsDownUp className="size-3" aria-hidden="true" />
         </button>
+        <button
+          type="button"
+          onClick={() => setSortMode((mode) => nextSearchSortMode(mode))}
+          aria-label={sortMode === "path" ? strings.searchSortByPath : strings.searchSortByCount}
+          title={sortMode === "path" ? strings.searchSortByPath : strings.searchSortByCount}
+          aria-pressed={sortMode === "matches"}
+          className={[
+            "ml-auto rounded px-1 py-0.5 text-[10px] leading-4 transition-colors",
+            sortMode === "matches"
+              ? "bg-primary/15 text-primary ring-1 ring-primary/40"
+              : "text-muted-foreground hover:bg-accent hover:text-foreground",
+          ].join(" ")}
+        >
+          {sortMode === "path" ? strings.searchSortByPath : strings.searchSortByCount}
+        </button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto py-1">
@@ -271,69 +542,77 @@ export function SearchPanel({
         {state.status === "ready" && totalMatches === 0 && (
           <p className="px-3 py-2 text-[11px] text-muted-foreground">{strings.searchNoResults}</p>
         )}
-        {state.status === "ready" &&
-          state.repos.map((item) => (
-            <section key={item.repoId} data-explorer-search-repo={item.repoId}>
-              {showRepoHeaders && (
-                <p
-                  className="truncate px-2 py-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground"
-                  title={item.label}
-                >
-                  {item.label}
-                </p>
-              )}
-              {item.result.files.map((file) => {
-                const key = `${item.repoId}:${file.path}`;
-                const open = !collapsed.has(key);
-                return (
-                  <div key={key}>
-                    <button
-                      type="button"
-                      onClick={() => toggleFile(key)}
-                      aria-expanded={open}
-                      title={file.path}
-                      className="flex w-full items-center gap-1.5 px-2 py-[3px] text-left text-[12px] hover:bg-accent/60"
-                    >
-                      {open ? (
-                        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      )}
-                      <FileSearch className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="min-w-0 flex-1 truncate text-foreground/90">{file.path}</span>
-                      <span className="shrink-0 rounded-full bg-muted px-1.5 text-[10px] tabular-nums text-muted-foreground">
-                        {file.totalMatches}
-                      </span>
-                    </button>
-                    {open && (
-                      <div>
-                        {file.matches.slice(0, VISIBLE_MATCHES_PER_FILE).map((match) => (
-                          <MatchRow
-                            key={`${match.line}:${match.column}`}
-                            preview={match.preview}
-                            line={match.line}
-                            column={match.column}
-                            length={match.length}
-                            onOpen={() => onOpenMatch(item.repoId, file.path, match.line, match.column)}
-                          />
-                        ))}
-                        {file.matches.length < file.totalMatches && (
-                          <p className="px-7 py-0.5 text-[10px] text-muted-foreground">
-                            {file.matches.length}/{file.totalMatches}
-                          </p>
-                        )}
-                      </div>
+        {sections.map((item) => (
+          <section key={item.repoId} data-explorer-search-repo={item.repoId}>
+            {showRepoHeaders && (
+              <p
+                className="truncate px-2 py-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground"
+                title={item.label}
+              >
+                {item.label}
+              </p>
+            )}
+            {item.files.map((file) => {
+              const key = `${item.repoId}:${file.path}`;
+              const open = !collapsed.has(key);
+              return (
+                <div key={key}>
+                  <button
+                    type="button"
+                    onClick={() => toggleFile(key)}
+                    aria-expanded={open}
+                    title={file.path}
+                    className="flex w-full items-center gap-1.5 px-2 py-[3px] text-left text-[12px] hover:bg-accent/60"
+                  >
+                    {open ? (
+                      <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                     )}
-                  </div>
-                );
-              })}
-              {item.result.truncated && (
-                <p className="px-3 py-1 text-[10px] text-muted-foreground">
-                  {item.result.limitHit === "file-size" ? strings.searchSkippedLarge : strings.searchTruncated}
-                </p>
-              )}
-            </section>
-          ))}
+                    <FileSearch className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate text-foreground/90">{file.path}</span>
+                    <span className="shrink-0 rounded-full bg-muted px-1.5 text-[10px] tabular-nums text-muted-foreground">
+                      {file.totalMatches}
+                    </span>
+                  </button>
+                  {open && (
+                    <div>
+                      {file.matches.slice(0, VISIBLE_MATCHES_PER_FILE).map((match) => (
+                        <MatchRow
+                          key={`${match.line}:${match.column}`}
+                          preview={match.preview}
+                          line={match.line}
+                          column={match.column}
+                          length={match.length}
+                          onOpen={() => onOpenMatch(item.repoId, file.path, match.line, match.column)}
+                        />
+                      ))}
+                      {file.matches.length < file.totalMatches && (
+                        <p className="px-7 py-0.5 text-[10px] text-muted-foreground">
+                          {file.matches.length}/{file.totalMatches}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {item.notice === "cancelled" && (
+              <p className="px-3 py-1 text-[10px] text-muted-foreground">{strings.searchCancelled}</p>
+            )}
+            {item.notice !== null && item.notice !== "cancelled" && (
+              <p className="px-3 py-1 text-[10px] text-muted-foreground">
+                {item.notice === "file-size" ? strings.searchSkippedLarge : strings.searchTruncated}
+              </p>
+            )}
+          </section>
+        ))}
+        {/* Which engine answered is not a debug detail: without ripgrep a big
+            repository is noticeably slower, and a reader deserves to know why
+            rather than guess that the app got worse. */}
+        {sections.some((item) => item.engine === "node") && (
+          <p className="px-3 py-1 text-[10px] text-muted-foreground">{strings.searchRipgrepOff}</p>
+        )}
       </div>
       {/* `pending` only gates the very first read; searching waits for `repos`
           so the panel never queries a list that is still arriving. */}
@@ -345,10 +624,10 @@ export function SearchPanel({
 }
 
 function allFileKeys(state: SearchState): string[] {
-  if (state.status !== "ready") return [];
+  if (state.status !== "ready" && state.status !== "streaming") return [];
   const keys: string[] = [];
   for (const item of state.repos) {
-    for (const file of item.result.files) keys.push(`${item.repoId}:${file.path}`);
+    for (const file of item.files) keys.push(`${item.repoId}:${file.path}`);
   }
   return keys;
 }

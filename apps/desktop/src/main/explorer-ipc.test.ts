@@ -49,6 +49,7 @@ const {
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
+  EXPLORER_SEARCH_CANCEL_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
 } = await import("../shared/explorer-api");
 const { registerExplorerRoots, setupExplorerIpc, unregisterExplorerRoots } = await import("./explorer-ipc");
@@ -151,6 +152,7 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_COMMIT_FILES_CHANNEL,
         EXPLORER_REPOS_CHANNEL,
         EXPLORER_SEARCH_CHANNEL,
+        EXPLORER_SEARCH_CANCEL_CHANNEL,
         EXPLORER_ABSOLUTE_PATH_CHANNEL,
         EXPLORER_SHOW_IN_FOLDER_CHANNEL,
         EXPLORER_CLASSIFY_CHANNEL,
@@ -928,6 +930,8 @@ describe("explorer:search", () => {
       matches: { line: number; column: number; length: number; preview: string }[];
     }[];
     scanned: number;
+    engine: "ripgrep" | "node";
+    cancelled: boolean;
     truncated: boolean;
     limitHit: string | null;
   };
@@ -1008,6 +1012,42 @@ describe("explorer:search", () => {
     ).toEqual(expect.objectContaining({ ok: false, reason: "invalid-query" }));
     expect(await call(EXPLORER_SEARCH_CHANNEL, "worktree", "  ")).toEqual(
       expect.objectContaining({ ok: false, reason: "invalid-query" }),
+    );
+  });
+
+  it("reports which engine answered", async () => {
+    const result = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "export");
+    // `node` is the walker running because no `rg` was resolvable. Both are
+    // legitimate; the field exists so the panel can say which, instead of the
+    // reader guessing why a search felt slow.
+    expect(["ripgrep", "node"]).toContain(result.engine);
+  });
+
+  it("restricts the search to the named files", async () => {
+    const result = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "export", {
+      files: ["src/app.ts"],
+    });
+    expect(paths(result)).toEqual(["src/app.ts"]);
+  });
+
+  it("treats an empty selection as no restriction", async () => {
+    const result = await call<SearchResult>(EXPLORER_SEARCH_CHANNEL, "worktree", "export", {
+      files: [],
+    });
+    expect(paths(result)).toEqual(["src/added.ts", "src/app.ts"]);
+  });
+
+  it("answers a cancel for a search it is not running", async () => {
+    // The search may have finished between the click and the message; that is
+    // not an error, and reporting one would be a toast about nothing.
+    expect(await call(EXPLORER_SEARCH_CANCEL_CHANNEL, "no-such-request")).toEqual(
+      expect.objectContaining({ ok: true, cancelled: false }),
+    );
+  });
+
+  it("rejects a cancel whose request id is not a string", async () => {
+    expect(await call(EXPLORER_SEARCH_CANCEL_CHANNEL, 42)).toEqual(
+      expect.objectContaining({ ok: false }),
     );
   });
 });

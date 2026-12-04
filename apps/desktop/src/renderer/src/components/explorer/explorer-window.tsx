@@ -623,6 +623,17 @@ function ExplorerBody({
   const activeFileTab = activeTab?.kind === "file" ? activeTab : null;
 
   /**
+   * What the search panel's "仅选中项" switch scopes to: the file the reader is
+   * looking at. `external` tabs are excluded on purpose — a symbol jump into
+   * `$GOROOT` is outside every repository this search runs over, so scoping to
+   * it would ask ripgrep for a path that is not under its root.
+   */
+  const searchSelection =
+    activeTab?.kind === "file" && typeof activeTab.path === "string" && activeTab.path.length > 0
+      ? { repoId: activeTab.repoId ?? "root", path: activeTab.path }
+      : null;
+
+  /**
    * "Reveal" requests coming from the tab context menu.
    *
    * The sidebar panels own their expand/collapse, filter and scroll state, so
@@ -909,6 +920,7 @@ function ExplorerBody({
                         repos={repos}
                         pending={reposPending}
                         error={reposError}
+                        selection={searchSelection}
                         onOpenMatch={openMatch}
                         strings={strings}
                       />

@@ -47,7 +47,9 @@ import {
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
+  EXPLORER_SEARCH_CANCEL_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
+  EXPLORER_SEARCH_PROGRESS_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerApi,
   type ExplorerBranchState,
@@ -63,6 +65,7 @@ import {
   type ExplorerResult,
   type ExplorerRootInfo,
   type ExplorerSearchOptions,
+  type ExplorerSearchProgress,
   type ExplorerSearchResult,
   type ExplorerTarget,
 } from "../shared/explorer-api";
@@ -515,6 +518,20 @@ const desktopAPI = {
       options?: ExplorerSearchOptions,
     ): Promise<ExplorerResult<ExplorerSearchResult>> =>
       ipcRenderer.invoke(EXPLORER_SEARCH_CHANNEL, target, query, options),
+    onSearchProgress: (listener: (progress: ExplorerSearchProgress) => void): (() => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        progress: ExplorerSearchProgress,
+      ): void => {
+        listener(progress);
+      };
+      ipcRenderer.on(EXPLORER_SEARCH_PROGRESS_CHANNEL, handler);
+      return () => {
+        ipcRenderer.off(EXPLORER_SEARCH_PROGRESS_CHANNEL, handler);
+      };
+    },
+    cancelSearch: (requestId: string): Promise<ExplorerResult<{ cancelled: boolean }>> =>
+      ipcRenderer.invoke(EXPLORER_SEARCH_CANCEL_CHANNEL, requestId),
     absolutePath: (
       target: ExplorerTarget,
       path: string,

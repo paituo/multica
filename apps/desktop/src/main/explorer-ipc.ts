@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
@@ -18,7 +18,9 @@ import {
   EXPLORER_READ_FILE_CHANNEL,
   EXPLORER_REPOS_CHANNEL,
   EXPLORER_ROOT_INFO_CHANNEL,
+  EXPLORER_SEARCH_CANCEL_CHANNEL,
   EXPLORER_SEARCH_CHANNEL,
+  EXPLORER_SEARCH_PROGRESS_CHANNEL,
   EXPLORER_SHOW_IN_FOLDER_CHANNEL,
   type ExplorerChangeSet,
   type ExplorerBranchState,
@@ -35,6 +37,7 @@ import {
   type ExplorerRootInfo,
   type ExplorerSearchFile,
   type ExplorerSearchMatch,
+  type ExplorerSearchProgress,
   type ExplorerSearchResult,
   type ExplorerTarget,
 } from "../shared/explorer-api";
@@ -48,6 +51,12 @@ import {
 } from "./explorer-git-parse";
 import { existingDirectory, failure, resolveInside } from "./explorer-paths";
 import { classifyExternal, discoverGoRoots, readExternalFile } from "./explorer-external";
+import {
+  buildRipgrepArgs,
+  resolveRipgrepBinary,
+  RipgrepJsonParser,
+  type RipgrepFileHit,
+} from "./ripgrep";
 
 /**
  * Filesystem and git access for task explorer windows.
@@ -860,23 +869,67 @@ function globListMatcher(list: string | undefined): RegExp | null {
 }
 
 /**
- * Text search over one repository.
+ * Running searches, keyed by `webContentsId:requestId`.
  *
- * Deliberately not ripgrep: the desktop app ships no `rg` binary, and spawning
- * one would mean a second thing to install on a Windows box that already has
- * `git`. Reading files in Node is slower, so the ceilings above bound it — the
- * result of a search is a list of places to look, not an index.
+ * Cancelling is a kill, so the handle has to outlive the invoke: the reader's
+ * "stop" arrives while the search handler is still awaiting the process. Keys
+ * carry the sender id so one window can never stop another window's search, and
+ * a cancel for an unknown key is a no-op — a search that finished a moment ago
+ * is not a failure.
+ */
+type SearchControl = {
+  cancelled: boolean;
+  /** Stop the underlying work; null until the process or worker pool exists. */
+  stop: (() => void) | null;
+};
+
+const searchControls = new Map<string, SearchControl>();
+
+/** `senderId:requestId` — a window can only ever stop its own searches. */
+function searchKey(event: IpcMainInvokeEvent, requestId: string): string {
+  return `${event.sender.id}:${requestId}`;
+}
+
+/** How often progress is pushed. A tick per match would flood the IPC channel. */
+const SEARCH_PROGRESS_INTERVAL_MS = 120;
+
+type SearchOptions = {
+  matchCase?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  include?: string;
+  exclude?: string;
+  files?: string[];
+};
+
+/**
+ * Restrict the candidate list to the reader's selection.
+ *
+ * `files` is a set of repository-relative paths the renderer got from the tree,
+ * so they are trusted for *content* but still only ever compared — never
+ * resolved — here. An empty selection is treated as "no restriction" rather
+ * than "search nothing": a reader who toggles the switch with nothing selected
+ * should not get a blank panel that looks like a broken search.
+ */
+function selectedFilter(files: string[] | undefined): Set<string> | null {
+  const list = (files ?? []).filter((path) => path.length > 0);
+  return list.length > 0 ? new Set(list) : null;
+}
+
+/**
+ * Text search over one repository, without ripgrep.
+ *
+ * This is the fallback: a Windows box with `git` but no `rg` still has to be
+ * able to search. It reads files in Node, so the ceilings above bound it — the
+ * result of a search is a list of places to look, not an index. Options and
+ * results are identical to the ripgrep path, which is what makes the engine
+ * swappable.
  */
 async function searchInRoot(
   root: string,
   query: string,
-  options: {
-    matchCase?: boolean;
-    wholeWord?: boolean;
-    regex?: boolean;
-    include?: string;
-    exclude?: string;
-  },
+  options: SearchOptions,
+  control: SearchControl,
 ): Promise<ExplorerSearchResult> {
   const body = options.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const source = options.wholeWord ? `\\b(?:${body})\\b` : body;
@@ -884,7 +937,9 @@ async function searchInRoot(
 
   const include = globListMatcher(options.include);
   const exclude = globListMatcher(options.exclude);
+  const only = selectedFilter(options.files);
   const candidates = (await searchablePaths(root)).filter((path) => {
+    if (only && !only.has(path)) return false;
     if (include && !include.test(path)) return false;
     if (exclude && exclude.test(path)) return false;
     return true;
@@ -902,13 +957,13 @@ async function searchInRoot(
    * bound, and 8 concurrent reads keeps a spinning disk busy without opening
    * thousands of descriptors.
    *
-   * The three exits are checked at the top of every iteration, so a worker
-   * returns as soon as the shared budget is spent — the results already
-   * collected stay valid.
+   * The exits are checked at the top of every iteration, so a worker returns as
+   * soon as the shared budget is spent — the results already collected stay
+   * valid, which is what makes a cancel keep what it found.
    */
   const worker = async (): Promise<void> => {
     for (;;) {
-      if (limitHit !== null) return;
+      if (limitHit !== null || control.cancelled) return;
       const relative = candidates[cursor];
       cursor += 1;
       if (relative === undefined) return;
@@ -971,7 +1026,162 @@ async function searchInRoot(
 
   files.sort((left, right) => left.path.localeCompare(right.path));
   if (limitHit === null && skippedOversize) limitHit = "file-size";
-  return { files, scanned, limitHit, truncated: limitHit !== null };
+  return {
+    files,
+    scanned,
+    engine: "node",
+    cancelled: control.cancelled,
+    limitHit,
+    truncated: limitHit !== null,
+  };
+}
+
+/**
+ * The same search, run by ripgrep.
+ *
+ * `--json` is what makes this streaming rather than a single blob at the end:
+ * each `match` event is parsed as it arrives, so the panel fills in while the
+ * disk is still being read, and every batch that reaches it is already final.
+ *
+ * Stopping is `child.kill()`. Reaching a ceiling kills it too — there is no
+ * point letting rg read 40 000 files for hits that would be thrown away — and
+ * `parser.finish()` keeps whatever the killed process had already reported.
+ */
+function searchWithRipgrep(
+  root: string,
+  binary: string,
+  query: string,
+  options: SearchOptions,
+  control: SearchControl,
+  onProgress: (files: number, matches: number, batch: ExplorerSearchFile[]) => void,
+): Promise<{ files: ExplorerSearchFile[]; scanned: number; limitHit: ExplorerSearchResult["limitHit"]; cancelled: boolean }> {
+  const args = buildRipgrepArgs(query, {
+    matchCase: options.matchCase,
+    wholeWord: options.wholeWord,
+    regex: options.regex,
+    include: options.include,
+    exclude: options.exclude,
+    files: options.files,
+    maxFileBytes: MAX_SEARCH_FILE_BYTES,
+  });
+
+  const parser = new RipgrepJsonParser({
+    maxFiles: MAX_SEARCH_RESULT_FILES,
+    maxMatches: MAX_SEARCH_MATCHES,
+    maxMatchesPerFile: MAX_SEARCH_MATCHES_PER_FILE,
+  });
+
+  return new Promise((resolvePromise, reject) => {
+    // stdin is closed rather than piped: with no positional path ripgrep would
+    // search stdin instead of the working directory and wait forever for input
+    // that never comes. The argument vector always names a path now, and this
+    // makes the failure impossible even if that ever regresses.
+    const child = spawn(binary, args, {
+      cwd: root,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const collected: ExplorerSearchFile[] = [];
+    let lastTick = Date.now();
+    let settled = false;
+
+    const kill = (): void => {
+      if (!child.killed) child.kill();
+    };
+    control.stop = () => {
+      control.cancelled = true;
+      kill();
+    };
+
+    /** How much of `collected` the panel has already been given. */
+    let flushed = 0;
+
+    const absorb = (hits: RipgrepFileHit[]): void => {
+      for (const hit of hits) collected.push(hit);
+      if (parser.stopped) kill();
+    };
+
+    const tick = (): void => {
+      const live = parser.progress;
+      const batch = collected.slice(flushed);
+      flushed = collected.length;
+      onProgress(live.files, live.matches, batch);
+    };
+
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      absorb(parser.finish());
+      collected.sort((left, right) => left.path.localeCompare(right.path));
+      const scanned = parser.progress.scanned;
+      resolvePromise({
+        files: collected,
+        scanned,
+        // A kill we caused is either the reader's cancel or a ceiling; a
+        // `file-size` stop cannot happen here because rg filters by size
+        // silently instead of reporting it.
+        limitHit: control.cancelled ? null : parser.stopped ? "matches" : null,
+        cancelled: control.cancelled,
+      });
+    };
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      absorb(parser.push(chunk));
+      const now = Date.now();
+      if (now - lastTick >= SEARCH_PROGRESS_INTERVAL_MS && !settled) {
+        lastTick = now;
+        tick();
+      }
+    });
+
+    // stderr is drained and discarded: `--no-messages` already silences the
+    // ordinary noise, and a full pipe would block the child.
+    child.stderr?.resume();
+
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.on("close", finish);
+  });
+}
+
+/**
+ * Text search over one repository, with whichever engine is available.
+ *
+ * ripgrep is preferred: it is a compiled multi-threaded searcher, so the main
+ * process parses instead of scanning and a large checkout stops being a stall.
+ * When no `rg` can be resolved — or the resolved one fails to start — the Node
+ * walker answers the same question more slowly. `engine` on the result says
+ * which one ran, so the fallback is visible instead of silent.
+ */
+async function searchRepository(
+  root: string,
+  query: string,
+  options: SearchOptions,
+  control: SearchControl,
+  onProgress: (files: number, matches: number, batch: ExplorerSearchFile[]) => void,
+): Promise<ExplorerSearchResult> {
+  const binary = await resolveRipgrepBinary();
+  if (binary) {
+    try {
+      const result = await searchWithRipgrep(root, binary, query, options, control, onProgress);
+      return {
+        files: result.files,
+        scanned: result.scanned,
+        engine: "ripgrep",
+        cancelled: result.cancelled,
+        limitHit: result.limitHit,
+        truncated: result.limitHit !== null || result.cancelled,
+      };
+    } catch {
+      // A binary that exists but will not start (wrong architecture, blocked by
+      // policy) must not turn into "search is broken": fall through.
+    }
+  }
+  return searchInRoot(root, query, options, control);
 }
 
 /**
@@ -1628,17 +1838,80 @@ export function setupExplorerIpc(): void {
         const value = settings[key];
         return typeof value === "string" && value.trim().length > 0 ? value : undefined;
       };
+      const requestId = typeof settings.requestId === "string" ? settings.requestId : null;
+      const files = Array.isArray(settings.files)
+        ? settings.files.filter((item): item is string => typeof item === "string")
+        : undefined;
+
+      /**
+       * The pattern is validated here, not by the engine.
+       *
+       * The Node walker happens to throw a `SyntaxError` from `new RegExp`, and
+       * the handler turned that into `invalid-query`; ripgrep instead exits with
+       * status 2 and prints to stderr, which is suppressed and unread — so with
+       * ripgrep the same typo came back as "no results found". Checking once, up
+       * front, keeps the answer identical whichever engine runs.
+       */
+      if (settings.regex === true) {
+        try {
+          new RegExp(query);
+        } catch (error) {
+          return failure("invalid-query", error instanceof Error ? error.message : undefined);
+        }
+      }
+
+      const control: SearchControl = { cancelled: false, stop: null };
+      const key = requestId ? searchKey(event, requestId) : null;
+      if (key) searchControls.set(key, control);
+
+      const started = Date.now();
+      const sender = event.sender;
+      const onProgress = (matchedFiles: number, matches: number, batch: ExplorerSearchFile[]): void => {
+        if (!requestId || sender.isDestroyed()) return;
+        const progress: ExplorerSearchProgress = {
+          requestId,
+          files: matchedFiles,
+          matches,
+          scanned: 0,
+          elapsedMs: Date.now() - started,
+          batch,
+          done: false,
+        };
+        sender.send(EXPLORER_SEARCH_PROGRESS_CHANNEL, progress);
+      };
 
       try {
-        return ok(
-          await searchInRoot(resolved.root, query, {
+        const result = await searchRepository(
+          resolved.root,
+          query,
+          {
             matchCase: settings.matchCase === true,
             wholeWord: settings.wholeWord === true,
             regex: settings.regex === true,
             include: text("include"),
             exclude: text("exclude"),
-          }),
+            files,
+          },
+          control,
+          onProgress,
         );
+
+        // A closing tick, so the panel can stop the spinner without having to
+        // treat the response as the only signal — and so a search that ended
+        // before its first tick still reports a final state.
+        if (requestId && !sender.isDestroyed()) {
+          const total = result.files.reduce((sum, file) => sum + file.totalMatches, 0);
+          sender.send(EXPLORER_SEARCH_PROGRESS_CHANNEL, {
+            requestId,
+            files: result.files.length,
+            matches: total,
+            scanned: result.scanned,
+            elapsedMs: Date.now() - started,
+            done: true,
+          } satisfies ExplorerSearchProgress);
+        }
+
+        return ok(result);
       } catch (error) {
         // A bad pattern is the reader's typo, not a broken installation: it gets
         // its own reason so the panel can say "invalid regular expression"
@@ -1646,7 +1919,28 @@ export function setupExplorerIpc(): void {
         if (error instanceof SyntaxError) return failure("invalid-query", error.message);
         if (error instanceof Error && error.message === "git_not_found") return failure("no-git");
         return failure("failed", error instanceof Error ? error.message : undefined);
+      } finally {
+        if (key) searchControls.delete(key);
       }
+    },
+  );
+
+  /**
+   * Stop one running search.
+   *
+   * `cancelled: false` for an unknown id is the honest answer, not an error: the
+   * search may have finished between the click and the message, and a toast
+   * saying "that search no longer exists" for a completed search would be noise.
+   */
+  ipcMain.handle(
+    EXPLORER_SEARCH_CANCEL_CHANNEL,
+    async (event, requestId: unknown): Promise<ExplorerResult<{ cancelled: boolean }>> => {
+      if (typeof requestId !== "string" || requestId.length === 0) return failure("invalid-query");
+      const control = searchControls.get(searchKey(event, requestId));
+      if (!control) return ok({ cancelled: false });
+      control.cancelled = true;
+      control.stop?.();
+      return ok({ cancelled: true });
     },
   );
 
