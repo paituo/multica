@@ -242,6 +242,15 @@ function ExplorerBody({
     setMountedPanels((previous) => (previous.includes(next) ? previous : [...previous, next]));
   }, []);
 
+  /**
+   * A write already happened on disk: the tree, the change list and every
+   * viewer's blob are now stale. One token drives all three, so bumping it is
+   * the whole "reload what you are looking at" story. It is also handed to the
+   * viewers themselves, because a rename applied from inside the editor must
+   * reach the tree *and* the other panes showing the same file.
+   */
+  const refreshFiles = useCallback(() => setRefreshToken((value) => value + 1), []);
+
   const storedSidebarWidth = useExplorerViewPrefs((pref) => pref.sidebarWidth);
   const setSidebarWidth = useExplorerViewPrefs((pref) => pref.setSidebarWidth);
   const resetSidebarWidth = useExplorerViewPrefs((pref) => pref.resetSidebarWidth);
@@ -1129,6 +1138,7 @@ function ExplorerBody({
                     refreshToken={refreshToken}
                     strings={strings}
                     onOpenLocation={openLocation}
+                    onFilesChanged={refreshFiles}
                   />
                 ))}
               </div>
@@ -1160,6 +1170,7 @@ function ExplorerBody({
                       refreshToken={refreshToken}
                       strings={strings}
                       onOpenLocation={openLocation}
+                      onFilesChanged={refreshFiles}
                     />
                   </div>
                 </div>
@@ -1239,6 +1250,7 @@ function ExplorerTabPane({
   refreshToken,
   strings,
   onOpenLocation,
+  onFilesChanged,
 }: {
   tab: ExplorerTab;
   visible: boolean;
@@ -1246,6 +1258,7 @@ function ExplorerTabPane({
   target: ExplorerTarget;
   refreshToken: number;
   strings: ExplorerStrings;
+  onFilesChanged?: () => void;
   onOpenLocation: (location: {
     absolutePath: string;
     line: number;
@@ -1268,11 +1281,12 @@ function ExplorerTabPane({
           path={tab.path ?? ""}
           revealLine={tab.line ?? null}
           revealColumn={tab.column ?? null}
-          refreshToken={token}
-          visible={visible}
-          strings={strings}
-          onOpenLocation={onOpenLocation}
-        />
+    refreshToken={token}
+            visible={visible}
+            strings={strings}
+            onOpenLocation={onOpenLocation}
+            onFilesChanged={onFilesChanged}
+          />
       ) : tab.kind === "external" ? (
         /*
          * A jumped-to file from the standard library or a module. `path` is

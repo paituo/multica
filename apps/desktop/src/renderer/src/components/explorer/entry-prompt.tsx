@@ -70,7 +70,10 @@ export function EntryPrompt({
 
   return (
     <div
-      className="absolute inset-0 z-50 flex items-start justify-center bg-black/25 pt-[18vh]"
+      // `fixed`, not `absolute`: this dialog is opened both from the window and
+      // from inside a tab pane, and a pane is a scroll container — absolute
+      // would centre it inside the scrolled content instead of the viewport.
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 pt-[18vh]"
       data-entry-prompt=""
       role="presentation"
       // A click on the backdrop cancels, the way Esc does. Clicks inside the

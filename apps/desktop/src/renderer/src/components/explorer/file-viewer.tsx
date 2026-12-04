@@ -26,6 +26,12 @@ import { GotoLineBar } from "./goto-line-bar";
 import { lspEditorOptions } from "./lsp-editor-options";
 import { BASE_EDITOR_OPTIONS, currentThemeName, languageFor, monaco, ready } from "./monaco-setup";
 import { type LspConnection, connectLanguageServer, releaseLanguageServer } from "./lsp-client";
+import { EntryPrompt } from "./entry-prompt";
+import { writeFailureText } from "./entry-ops";
+import {
+  applyWorkspaceEditToDisk,
+  type LspWorkspaceEdit,
+} from "./workspace-edit";
 import { outlineFromText } from "./outline-from-text";
 import { useDocumentSymbols } from "./use-document-symbols";
 import { PreviewFindBar } from "./preview-find-bar";
@@ -82,6 +88,7 @@ export function FileViewer({
   visible,
   strings,
   onOpenLocation,
+  onFilesChanged,
 }: {
   target: ExplorerTarget;
   /** Repository the file lives in; `null` for the target root itself. */
@@ -112,6 +119,12 @@ export function FileViewer({
    * outside it) belongs to the window, which owns the tab strip.
    */
   onOpenLocation?: (location: { absolutePath: string; line: number; column: number }) => void;
+  /**
+   * Something on disk changed under the window (a rename applied across files,
+   * a code action that created one). The window bumps its refresh token; the
+   * viewer's own reload is already keyed on that token.
+   */
+  onFilesChanged?: () => void;
 }) {
   const [state, setState] = useState<ViewerState>({ status: "loading" });
   /**
@@ -673,6 +686,204 @@ export function FileViewer({
     items: ReferenceItem[];
   }>({ status: "idle", items: [] });
 
+  // --- G-21: rename symbol and code actions -------------------------------
+  //
+  // Both are write operations, and both are driven from the editor rather than
+  // from a provider: a Monaco `RenameProvider` would apply the edit to a
+  // read-only model, which loses it on the next reload. Instead the request goes
+  // out through the client, the answer is applied to the files on disk, and the
+  // window refreshes. One consequence worth stating: this window has no unsaved
+  // state, so there is nothing to merge with — what is on disk is what gets
+  // edited.
+
+  /** The rename dialog: the caret position it was opened at, and the old name. */
+  const [renamePrompt, setRenamePrompt] = useState<{
+    position: monaco.Position;
+    initialValue: string;
+  } | null>(null);
+  const [renameError, setRenameError] = useState<string | null>(null);
+
+  const [actions, setActions] = useState<{
+    status: "idle" | "loading" | "ready";
+    position: monaco.Position | null;
+    items: Array<{ title: string; edit: LspWorkspaceEdit | null; unsupported: boolean }>;
+  }>({ status: "idle", position: null, items: [] });
+
+  /**
+   * Write one `WorkspaceEdit` to disk.
+   *
+   * Returns the message to show, or null on success. Files outside the root are
+   * skipped rather than refused wholesale: gopls happily offers a rename that
+   * touches a module in the cache, and the useful half of that answer is still
+   * the part inside the task.
+   */
+  const applyWorkspaceEdit = useCallback(
+    async (edit: LspWorkspaceEdit): Promise<string | null> => {
+      const rootUri = connection?.rootUri.toString() ?? "";
+      const outcome = await applyWorkspaceEditToDisk(
+        edit,
+        {
+          read: async (path) => {
+            const read = await window.desktopAPI.explorer.readFile(target, path, { repoId });
+            return read.ok && read.content.kind === "text" ? read.content.text : null;
+          },
+          write: async (path, text) => {
+            const saved = await window.desktopAPI.explorer.writeFile(target, path, text, { repoId });
+            return saved.ok ? { ok: true } : { ok: false, reason: saved.reason };
+          },
+        },
+        rootUri,
+      );
+
+      if (outcome.kind === "nothing") {
+        return outcome.unsupported.length > 0 ? strings.applyEditFailed : strings.codeActionEmpty;
+      }
+      if (outcome.kind === "failed") {
+        // Say which file and why: a rename that stopped halfway is the one
+        // failure where "it did not work" is not enough to act on.
+        return writeFailureText(strings, outcome.reason, `${strings.applyEditFailed} (${outcome.path})`);
+      }
+      onFilesChanged?.();
+      // A partial answer is still an answer; say what could not be done rather
+      // than reporting success for a rename that skipped a file.
+      return outcome.outside.length > 0 || outcome.unsupported.length > 0
+        ? strings.applyEditFailed
+        : null;
+    },
+    [connection, onFilesChanged, repoId, strings, target],
+  );
+
+  /**
+   * `F2`. `prepareRename` first, because that is what tells the server to say
+   * "this is not a renameable symbol" instead of answering with an edit that
+   * renames nothing — and because the placeholder it returns is the right text
+   * to pre-fill the dialog with.
+   */
+  const startRename = useCallback(async () => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const position = editor?.getPosition();
+    if (!editor || !model || !position || !connection) return;
+
+    const params = {
+      textDocument: { uri: model.uri.toString() },
+      position: { line: position.lineNumber - 1, character: position.column - 1 },
+    };
+    try {
+      const prepared = await connection.client.sendRequest<unknown>(
+        "textDocument/prepareRename",
+        params,
+      );
+      const initialValue =
+        typeof prepared === "string"
+          ? prepared
+          : (prepared as { placeholder?: unknown } | null)?.placeholder;
+      setRenameError(null);
+      setRenamePrompt({
+        position,
+        initialValue:
+          typeof initialValue === "string" && initialValue.length > 0
+            ? initialValue
+            : (model.getWordAtPosition(position)?.word ?? ""),
+      });
+    } catch {
+      // The server refused: the caret is not on a symbol it can rename. Saying
+      // so is better than opening a dialog that will fail after typing.
+      setRenameError(strings.renameFailed);
+    }
+  }, [connection, strings.renameFailed]);
+
+  const submitRename = useCallback(
+    async (newName: string) => {
+      const editor = editorRef.current;
+      const model = editor?.getModel();
+      if (!model || !renamePrompt || !connection) return;
+      const params = {
+        textDocument: { uri: model.uri.toString() },
+        position: {
+          line: renamePrompt.position.lineNumber - 1,
+          character: renamePrompt.position.column - 1,
+        },
+        newName,
+      };
+      try {
+        const edit = await connection.client.sendRequest<LspWorkspaceEdit>(
+          "textDocument/rename",
+          params,
+        );
+        const failure = await applyWorkspaceEdit(edit);
+        if (failure) {
+          setRenameError(failure);
+          return;
+        }
+        setRenamePrompt(null);
+        setRenameError(null);
+      } catch {
+        setRenameError(strings.renameFailed);
+      }
+    },
+    [applyWorkspaceEdit, connection, renamePrompt, strings.renameFailed],
+  );
+
+  /**
+   * `Ctrl+.` — ask the server what it can do at the caret.
+   *
+   * The cursor position is captured with the answer so that picking an item
+   * applies *that* item's edit; re-reading the caret after the list has been on
+   * screen would let a stray click move the target.
+   */
+  const openCodeActions = useCallback(async () => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    const position = editor?.getPosition();
+    if (!editor || !model || !position || !connection) return;
+
+    const params = {
+      textDocument: { uri: model.uri.toString() },
+      range: {
+        start: { line: position.lineNumber - 1, character: position.column - 1 },
+        end: { line: position.lineNumber - 1, character: position.column - 1 },
+      },
+      context: { diagnostics: [] },
+    };
+    setActions({ status: "loading", position, items: [] });
+    try {
+      const answer = await connection.client.sendRequest<unknown>("textDocument/codeAction", params);
+      const raw = Array.isArray(answer) ? answer : [];
+      const items = raw.flatMap((candidate) => {
+        if (typeof candidate !== "object" || candidate === null) return [];
+        const record = candidate as { title?: unknown; edit?: unknown; command?: unknown; disabled?: unknown };
+        if (typeof record.title !== "string") return [];
+        // A disabled action is real information (gopls uses it to explain why
+        // an import cannot be added), so it stays in the list, greyed out.
+        return [
+          {
+            title: record.title,
+            edit: (record.edit ?? null) as LspWorkspaceEdit | null,
+            unsupported: record.edit == null,
+          },
+        ];
+      });
+      setActions({ status: "ready", position, items });
+    } catch {
+      setActions({ status: "ready", position, items: [] });
+    }
+  }, [connection]);
+
+  const pickAction = useCallback(
+    async (index: number) => {
+      const item = actions.items[index];
+      setActions({ status: "idle", position: null, items: [] });
+      if (!item?.edit) {
+        window.alert(strings.codeActionEmpty);
+        return;
+      }
+      const failure = await applyWorkspaceEdit(item.edit);
+      if (failure) window.alert(failure);
+    },
+    [actions.items, applyWorkspaceEdit, strings.codeActionEmpty],
+  );
+
   const findReferences = useCallback(async () => {
     const position = positionForMenu();
     if (!position) return;
@@ -715,6 +926,39 @@ export function FileViewer({
       click.dispose();
     };
   }, [connection, onOpenLocation, locationsFor, strings.goToDefinition]);
+
+  /**
+   * `F2` and `Ctrl+.`, the two write-shaped keys VS Code binds in the editor.
+   *
+   * Registered apart from the navigation action above because they nap on
+   * different state: those two only need a connection, these also need the
+   * handlers that write.
+   */
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !connection) return;
+
+    const rename = editor.addAction({
+      id: "explorer.renameSymbol",
+      label: strings.renameSymbol,
+      keybindings: [monaco.KeyCode.F2],
+      contextMenuGroupId: "modification",
+      contextMenuOrder: 1,
+      run: () => void startRename(),
+    });
+    const codeAction = editor.addAction({
+      id: "explorer.codeAction",
+      label: strings.codeActions,
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Period],
+      contextMenuGroupId: "modification",
+      contextMenuOrder: 2,
+      run: () => void openCodeActions(),
+    });
+    return () => {
+      rename.dispose();
+      codeAction.dispose();
+    };
+  }, [connection, openCodeActions, startRename, strings.codeActions, strings.renameSymbol]);
 
   /**
    * Ctrl/Cmd + hover: underline the symbol and switch to a pointer.
@@ -1279,6 +1523,64 @@ export function FileViewer({
           onClose={() => setReferences({ status: "idle", items: [] })}
           strings={strings}
         />
+      )}
+
+      {renamePrompt && (
+        <EntryPrompt
+          request={{
+            title: strings.renameSymbol,
+            label: strings.renameSymbolPrompt,
+            initialValue: renamePrompt.initialValue,
+            confirm: strings.entryPromptConfirm,
+            cancel: strings.entryPromptCancel,
+          }}
+          error={renameError}
+          onSubmit={(value) => void submitRename(value)}
+          onCancel={() => {
+            setRenamePrompt(null);
+            setRenameError(null);
+          }}
+        />
+      )}
+
+      {/*
+       * The code-action list. Anchored to the editor pane rather than to the
+       * caret: Monaco's own widget host is not reachable from here, and a list
+       * that reflows with the text is harder to click than one that does not.
+       */}
+      {actions.status !== "idle" && (
+        <div
+          className="absolute top-10 left-4 z-40 flex max-h-[50vh] w-[320px] flex-col overflow-auto rounded-md border border-border bg-surface-raised py-1 text-[12px] shadow-[var(--menu-shadow)]"
+          role="dialog"
+          aria-label={strings.codeActions}
+          data-code-actions=""
+        >
+          {actions.status === "loading" && (
+            <p className="px-3 py-1.5 text-muted-foreground">{strings.loading}</p>
+          )}
+          {actions.status === "ready" && actions.items.length === 0 && (
+            <p className="px-3 py-1.5 text-muted-foreground">{strings.codeActionEmpty}</p>
+          )}
+          {actions.items.map((item, index) => (
+            <button
+              key={`${index}:${item.title}`}
+              type="button"
+              disabled={item.unsupported}
+              onClick={() => void pickAction(index)}
+              title={item.unsupported ? strings.codeActionEmpty : item.title}
+              className="truncate px-3 py-1.5 text-left hover:bg-accent/60 disabled:opacity-40"
+            >
+              {item.title}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setActions({ status: "idle", position: null, items: [] })}
+            className="mt-1 border-t border-border/60 px-3 py-1.5 text-left text-muted-foreground hover:bg-accent/60"
+          >
+            {strings.entryPromptCancel}
+          </button>
+        </div>
       )}
     </div>
   );
