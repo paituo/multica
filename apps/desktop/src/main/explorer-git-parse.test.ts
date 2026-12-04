@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseCommitLog,
   parseDecorations,
+  parseLeftRightCount,
   parseNameStatus,
   parseNumstat,
   parsePorcelain,
@@ -93,6 +94,24 @@ describe("parseNameStatus", () => {
 });
 
 const US = "\x1f";
+
+describe("parseLeftRightCount", () => {
+  it("reads the left column as behind and the right as ahead", () => {
+    // Real output of `git rev-list --left-right --count @{upstream}...HEAD`
+    // with three commits on the upstream and one local: the left column counts
+    // what the *upstream* has and HEAD does not.
+    expect(parseLeftRightCount("3\t1")).toEqual({ behind: 3, ahead: 1 });
+  });
+
+  it("accepts the spaces git uses on some platforms", () => {
+    expect(parseLeftRightCount("0 0")).toEqual({ behind: 0, ahead: 0 });
+  });
+
+  it("falls back to zero rather than NaN on empty output", () => {
+    // A repository whose upstream ref vanished mid-call prints nothing.
+    expect(parseLeftRightCount("")).toEqual({ behind: 0, ahead: 0 });
+  });
+});
 
 describe("parseDecorations", () => {
   it("strips the HEAD arrow and the tag prefix", () => {

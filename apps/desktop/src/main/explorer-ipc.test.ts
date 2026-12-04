@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Drives the real IPC handlers against a throwaway git repository, so the git
 // invocations, the containment checks and the porcelain parsing are exercised
@@ -34,6 +34,7 @@ vi.mock("electron", () => ({
 
 const {
   EXPLORER_ABSOLUTE_PATH_CHANNEL,
+  EXPLORER_BRANCH_STATE_CHANNEL,
   EXPLORER_CLASSIFY_CHANNEL,
   EXPLORER_COMMIT_FILES_CHANNEL,
   EXPLORER_FILE_HISTORY_CHANNEL,
@@ -146,6 +147,7 @@ describe("setupExplorerIpc registration", () => {
         EXPLORER_FILE_PAIR_AT_CHANNEL,
         EXPLORER_FILE_HISTORY_CHANNEL,
         EXPLORER_GIT_LOG_CHANNEL,
+        EXPLORER_BRANCH_STATE_CHANNEL,
         EXPLORER_COMMIT_FILES_CHANNEL,
         EXPLORER_REPOS_CHANNEL,
         EXPLORER_SEARCH_CHANNEL,
@@ -443,6 +445,132 @@ describe("explorer:git-log", () => {
   it("reports truncation instead of silently cutting the list", async () => {
     const result = await call<Log>(EXPLORER_GIT_LOG_CHANNEL, "worktree", { limit: 1 });
     expect(result.commits).toHaveLength(1);
+    expect(result.truncated).toBe(true);
+  });
+});
+
+describe("explorer:branch-state", () => {
+  type State = {
+    ok: true;
+    branch: string | null;
+    upstream: string | null;
+    ahead: number;
+    behind: number;
+    base: string | null;
+    unpushed: { hash: string; subject: string }[];
+    pushedOnBranch: { hash: string; subject: string }[];
+    truncated: boolean;
+  };
+
+  let bare: string;
+  let pushedSha: string;
+
+  beforeAll(() => {
+    // A local bare repository, so "pushed" can be observed without a network.
+    bare = mkdtempSync(join(tmpdir(), "explorer-remote-"));
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", "."], { cwd: bare });
+    git("remote", "add", "origin", bare);
+    // `origin/main` has to exist: it is what `base` forks from. Pinned to the
+    // root commit rather than to the local `main`, which an earlier case in
+    // this file merges the task branch into — a default branch that already
+    // contains HEAD would make the fork point the branch tip and hide every
+    // assertion below.
+    const rootSha = git("rev-list", "--max-parents=0", "HEAD");
+    git("push", "-q", "origin", `${rootSha}:refs/heads/main`);
+    git("push", "-q", "-u", "origin", BASE_BRANCH);
+    git("remote", "set-head", "origin", "-a");
+    pushedSha = git("rev-parse", "HEAD");
+  });
+
+  // Every case here commits and pushes; the shared repository has to look the
+  // same to the next one or the counts drift.
+  afterEach(() => {
+    git("reset", "-q", "--hard", pushedSha);
+    git("push", "-q", "-f", "origin", `${pushedSha}:refs/heads/${BASE_BRANCH}`);
+    makeDirty();
+  });
+
+  it("reports the upstream, the fork point and no unpushed work when in sync", async () => {
+    const result = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree");
+
+    expect(result.branch).toBe(BASE_BRANCH);
+    expect(result.upstream).toBe(`origin/${BASE_BRANCH}`);
+    expect(result.ahead).toBe(0);
+    expect(result.behind).toBe(0);
+    // The fork point is with `origin/main`, not with the upstream — with
+    // everything pushed the two are the same commit and this would be HEAD.
+    expect(result.base).toBe(git("rev-parse", "origin/main"));
+    expect(result.unpushed).toEqual([]);
+    // The baseline and agent commits are pushed and still branch-only.
+    expect(result.pushedOnBranch.map((commit) => commit.subject)).toContain(BASELINE_MESSAGE);
+    expect(result.truncated).toBe(false);
+  });
+
+  it("moves a commit from unpushed to pushed without losing it", async () => {
+    git("commit", "-q", "--allow-empty", "-m", "local work");
+
+    const before = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree");
+    expect(before.ahead).toBe(1);
+    expect(before.unpushed.map((commit) => commit.subject)).toEqual(["local work"]);
+    expect(before.pushedOnBranch.map((commit) => commit.subject)).not.toContain("local work");
+
+    git("push", "-q", "origin", BASE_BRANCH);
+
+    const after = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree");
+    expect(after.ahead).toBe(0);
+    expect(after.unpushed).toEqual([]);
+    // The same commit, now in the other section: this is the transition the
+    // panel exists to show.
+    expect(after.pushedOnBranch.map((commit) => commit.subject)).toEqual([
+      "local work",
+      "agent: change app and add file",
+      BASELINE_MESSAGE,
+    ]);
+  });
+
+  it("reports behind as well as ahead when the upstream has moved on", async () => {
+    // A commit pushed from a detached copy of the branch, so HEAD cannot see it.
+    git("commit", "-q", "--allow-empty", "-m", "remote work");
+    git("push", "-q", "origin", `HEAD:refs/heads/${BASE_BRANCH}`);
+    git("reset", "-q", "--hard", "HEAD~1");
+    git("fetch", "-q", "origin");
+
+    const result = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree");
+    expect(result.behind).toBe(1);
+    expect(result.ahead).toBe(0);
+  });
+
+  it("says a branch has no upstream instead of inventing one", async () => {
+    git("checkout", "-q", "-B", "never-pushed");
+
+    const result = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree");
+    expect(result.upstream).toBeNull();
+    expect(result.pushedOnBranch).toEqual([]);
+    expect(result.behind).toBe(0);
+    // Against `origin/main`, the branch's own two commits are what is sitting
+    // on this machine.
+    expect(result.ahead).toBe(2);
+    expect(result.unpushed.map((commit) => commit.subject)).toEqual([
+      "agent: change app and add file",
+      BASELINE_MESSAGE,
+    ]);
+  });
+
+  it("offers no ranges on a detached HEAD", async () => {
+    git("checkout", "-q", "--detach");
+
+    const result = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree");
+    expect(result).toMatchObject({
+      branch: null,
+      upstream: null,
+      unpushed: [],
+      pushedOnBranch: [],
+    });
+  });
+
+  it("caps both lists and says so", async () => {
+    const result = await call<State>(EXPLORER_BRANCH_STATE_CHANNEL, "worktree", { limit: 1 });
+    expect(result.pushedOnBranch).toHaveLength(1);
     expect(result.truncated).toBe(true);
   });
 });

@@ -1,6 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExplorerFileEntry, ExplorerRepoEntry } from "../../../../shared/explorer-api";
+import type {
+  ExplorerCommit,
+  ExplorerFileEntry,
+  ExplorerRepoEntry,
+} from "../../../../shared/explorer-api";
 import { ChangesPanel } from "./changes-panel";
 import { FileTree } from "./file-tree";
 import { EXPLORER_STRINGS } from "./strings";
@@ -51,6 +55,24 @@ const repo: ExplorerRepoEntry = {
 
 const gitStatus = vi.fn();
 const gitLog = vi.fn();
+const branchState = vi.fn();
+const commitFiles = vi.fn();
+
+/** A branch that has not left `origin/main` yet — the shape most cases want. */
+function branchStateOf(overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    branch: "main",
+    upstream: "origin/main",
+    ahead: 0,
+    behind: 0,
+    base: "abc1234",
+    unpushed: [],
+    pushedOnBranch: [],
+    truncated: false,
+    ...overrides,
+  };
+}
 
 beforeEach(() => {
   gitStatus.mockReset();
@@ -63,8 +85,12 @@ beforeEach(() => {
   });
   gitLog.mockReset();
   gitLog.mockResolvedValue({ ok: true, commits: [], branch: "main", truncated: false });
+  branchState.mockReset();
+  branchState.mockResolvedValue(branchStateOf());
+  commitFiles.mockReset();
+  commitFiles.mockResolvedValue({ ok: true, files: [entry("src/in-commit.ts", "M", " ")] });
   // Only the channels this pane touches; the rest of the bridge is unused.
-  vi.stubGlobal("desktopAPI", { explorer: { gitStatus, gitLog } });
+  vi.stubGlobal("desktopAPI", { explorer: { gitStatus, gitLog, branchState, commitFiles } });
 });
 
 function renderChangesPanel(onOpenDiff = vi.fn(), selectedPath: string | null = null) {
@@ -160,6 +186,104 @@ describe("ChangesPanel", () => {
     // of "this is what is open".
     expect(screen.getAllByTitle("src/both.ts")[0]).not.toHaveAttribute("aria-current");
     expect(screen.getByTitle("src/staged.ts")).not.toHaveAttribute("aria-current");
+  });
+});
+
+/**
+ * The three-way split: edits, commits that never left the machine, commits that
+ * did leave it but exist only on this branch, then older history.
+ */
+describe("ChangesPanel commit sections", () => {
+  const commit = (hash: string, subject: string): ExplorerCommit => ({
+    hash,
+    shortHash: hash.slice(0, 7),
+    subject,
+    author: "Ada",
+    date: "2026-12-01T10:00:00Z",
+    refs: [],
+    parents: ["0000000"],
+  });
+
+  const unpushedCommit = commit("aaa1111", "local work");
+  const pushedCommit = commit("bbb2222", "already pushed");
+
+  /** DOM order, which is the only thing that answers "which section is first". */
+  function precedes(first: HTMLElement, second: HTMLElement): boolean {
+    return Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  it("orders the sections as changes → unpushed → pushed → graph", async () => {
+    branchState.mockResolvedValue(
+      branchStateOf({ ahead: 1, unpushed: [unpushedCommit], pushedOnBranch: [pushedCommit] }),
+    );
+    renderChangesPanel();
+
+    const changes = await screen.findByRole("button", { name: /^changes/i });
+    const unpushed = screen.getByRole("button", { name: /unpushed commits/i });
+    const pushed = screen.getByRole("button", { name: /^pushed commits/i });
+    const graph = screen.getByRole("button", { name: /^graph/i });
+
+    expect(precedes(changes, unpushed)).toBe(true);
+    expect(precedes(unpushed, pushed)).toBe(true);
+    expect(precedes(pushed, graph)).toBe(true);
+  });
+
+  it("counts each group in its header", async () => {
+    branchState.mockResolvedValue(
+      branchStateOf({ ahead: 2, behind: 3, unpushed: [unpushedCommit], pushedOnBranch: [pushedCommit] }),
+    );
+    renderChangesPanel();
+
+    // The count is the real number even when the list below it was capped.
+    const unpushed = await screen.findByRole("button", { name: /unpushed commits/i });
+    expect(unpushed).toHaveTextContent("(2)");
+    // Behind is shown next to ahead, because "2 unpushed" alone hides that the
+    // upstream has moved on.
+    expect(unpushed).toHaveTextContent("↓3");
+  });
+
+  it("opens a commit's files from the unpushed section", async () => {
+    branchState.mockResolvedValue(branchStateOf({ ahead: 1, unpushed: [unpushedCommit] }));
+    renderChangesPanel();
+
+    fireEvent.click(await screen.findByTitle(/aaa1111/));
+    // A path that exists only in the commit, so the assertion cannot be
+    // satisfied by the change list above it.
+    expect(await screen.findByTitle("src/in-commit.ts")).toBeInTheDocument();
+    expect(commitFiles).toHaveBeenCalledWith("worktree", "aaa1111", { repoId: "root" });
+  });
+
+  it("collapses one section without touching the other", async () => {
+    branchState.mockResolvedValue(
+      branchStateOf({ ahead: 1, unpushed: [unpushedCommit], pushedOnBranch: [pushedCommit] }),
+    );
+    renderChangesPanel();
+
+    fireEvent.click(await screen.findByRole("button", { name: /unpushed commits/i }));
+    expect(screen.queryByTitle(/aaa1111/)).not.toBeInTheDocument();
+    expect(screen.getByTitle(/bbb2222/)).toBeInTheDocument();
+  });
+
+  it("says the branch has no upstream instead of pretending nothing was pushed", async () => {
+    branchState.mockResolvedValue(
+      branchStateOf({ upstream: null, base: null, ahead: 1, unpushed: [unpushedCommit] }),
+    );
+    renderChangesPanel();
+
+    // Once in the unpushed header (it has no ↑/↓ to report) and once where the
+    // pushed list would be — both say the same thing, which is the truth.
+    expect(await screen.findAllByText(strings.noUpstream)).toHaveLength(2);
+    expect(screen.queryByText(strings.noPushed)).not.toBeInTheDocument();
+  });
+
+  it("keeps a detached HEAD out of the branch sections entirely", async () => {
+    branchState.mockResolvedValue(branchStateOf({ branch: null, upstream: null, base: null }));
+    renderChangesPanel();
+
+    // The changes list still renders; the two commit sections simply do not
+    // exist, because "ahead of what" has no answer here.
+    expect(await screen.findByRole("button", { name: /^changes/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /unpushed commits/i })).not.toBeInTheDocument();
   });
 });
 

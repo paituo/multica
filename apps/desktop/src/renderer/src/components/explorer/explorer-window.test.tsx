@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExplorerRepoEntry } from "../../../../shared/explorer-api";
 import type { ExplorerWindowContext } from "../../../../shared/explorer-window";
 import { useExplorerTabs, explorerTabId } from "@/stores/explorer-tabs";
+import { locateInRepos } from "./explorer-window";
 import { EXPLORER_STRINGS } from "./strings";
 
 // The three complaints this file exists for:
@@ -75,6 +77,7 @@ const listFiles = vi.fn();
 const gitStatus = vi.fn();
 const repos = vi.fn();
 const gitLog = vi.fn();
+const branchState = vi.fn();
 const fileHistory = vi.fn();
 const filePair = vi.fn();
 const rootInfo = vi.fn();
@@ -126,6 +129,17 @@ beforeEach(() => {
     ],
   });
   gitLog.mockResolvedValue({ ok: true, commits: [], branch: "main", truncated: false });
+  branchState.mockResolvedValue({
+    ok: true,
+    branch: "main",
+    upstream: "origin/main",
+    ahead: 0,
+    behind: 0,
+    base: null,
+    unpushed: [],
+    pushedOnBranch: [],
+    truncated: false,
+  });
   fileHistory.mockResolvedValue({ ok: true, revisions: [], truncated: false });
   filePair.mockResolvedValue({
     ok: true,
@@ -137,7 +151,7 @@ beforeEach(() => {
   });
 
   vi.stubGlobal("desktopAPI", {
-    explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, fileHistory, filePair },
+    explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, branchState, fileHistory, filePair },
     closeWindow: vi.fn(),
   });
 });
@@ -277,7 +291,7 @@ describe("ExplorerWindow tab menu", () => {
   it("copies the absolute path through the main process", async () => {
     const absolutePath = vi.fn().mockResolvedValue({ ok: true, absolutePath: "/worktree/MUL-1/a.ts" });
     vi.stubGlobal("desktopAPI", {
-      explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, fileHistory, filePair, absolutePath },
+      explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, branchState, fileHistory, filePair, absolutePath },
       closeWindow: vi.fn(),
     });
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -360,7 +374,7 @@ describe("ExplorerWindow external tabs", () => {
   it("copies the absolute path without asking the main process to resolve it", async () => {
     const absolutePath = vi.fn();
     vi.stubGlobal("desktopAPI", {
-      explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, fileHistory, filePair, absolutePath },
+      explorer: { rootInfo, listFiles, gitStatus, repos, gitLog, branchState, fileHistory, filePair, absolutePath },
       closeWindow: vi.fn(),
     });
     const writeText = vi.fn().mockResolvedValue(undefined);
