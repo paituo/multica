@@ -4592,22 +4592,45 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		resp.InitiatorEmail = originator.Email
 	}
 
-	// Cross-agent handoff pointer. The resume path above is per-agent: it can
-	// only describe a run by the SAME agent, so an issue handed from a developer
-	// to a tester arrives with no machine-readable pointer to what the developer
-	// delivered, and whether the second run continues the first was up to the
-	// agent guessing a branch name. Offer the branch recorded by the newest
-	// completed run on this issue instead, whoever ran it.
+	// Cross-agent handoff pointer, delivered as prompt text rather than a wire
+	// field. The resume path above is per-agent: it can only describe a run by
+	// the SAME agent, so an issue handed from a developer to a tester arrives
+	// with no pointer to what the developer delivered, and whether the second
+	// run continues the first was up to the agent guessing a branch name.
+	// Appending to Agent.Instructions needs no daemon change — the daemon
+	// forwards whatever instructions the claim carries — so this also reaches
+	// clients that will not be upgraded.
 	//
 	// Skipped when PriorWorkDir already resolved: that means the same agent is
-	// continuing in its own directory, where the branch is checked out and the
-	// pointer would only add noise (and one query per claim).
-	if resp.PriorBranch == "" && resp.PriorWorkDir == "" && resp.ChatSessionID == "" &&
+	// continuing in its own directory, where the branch is already checked out
+	// and the pointer would only add noise (and one query per claim).
+	if resp.Agent != nil && resp.PriorWorkDir == "" && resp.ChatSessionID == "" &&
 		task.IssueID.Valid && requestHasClientCapability(r, protocol.DaemonCapabilityLocalWorktreeV1) {
-		resp.PriorBranch = h.resolvePriorBranch(r.Context(), *task)
+		if branch := h.resolvePriorBranch(r.Context(), *task); branch != "" {
+			block := priorBranchBriefing(branch)
+			if strings.TrimSpace(resp.Agent.Instructions) == "" {
+				resp.Agent.Instructions = block
+			} else {
+				resp.Agent.Instructions = resp.Agent.Instructions + "\n\n" + block
+			}
+		}
 	}
 
 	return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, nil
+}
+
+// priorBranchBriefing is the prompt block that names the branch the previous
+// completed run on the issue delivered. It deliberately does NOT tell the run
+// to check the branch out: the branch may hold work unrelated to this turn, and
+// a checkout would throw away the starting point the daemon already prepared.
+// Naming the branch and the exact command leaves that decision with the run,
+// which is the only party that knows what this turn is for.
+func priorBranchBriefing(branch string) string {
+	var b strings.Builder
+	b.WriteString("## Previous run on this issue\n\n")
+	fmt.Fprintf(&b, "An earlier completed run on this issue delivered its work on branch `%s`. This run did not start on that branch, so its commits are not in your working tree. Inspect it with `git log --oneline %s` or `git show %s`.\n\n", branch, branch, branch)
+	fmt.Fprintf(&b, "If this task continues that work, start from it: in an existing checkout run `git fetch` then `git checkout %s`; with no checkout yet, ask the platform for one with `multica repo checkout --ref %s`. If this task is unrelated to that branch, ignore this paragraph — do not check it out.\n", branch, branch)
+	return b.String()
 }
 
 // resolvePriorBranch returns the branch the newest completed run on this issue

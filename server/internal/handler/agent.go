@@ -475,15 +475,6 @@ type AgentTaskResponse struct {
 	CreatedAt          string                   `json:"created_at"`
 	PriorSessionID     string                   `json:"prior_session_id,omitempty"` // session ID from a previous task on same issue
 	PriorWorkDir       string                   `json:"prior_work_dir,omitempty"`   // work_dir from a previous task on same issue
-	// PriorBranch names the git branch the newest delivered run on this issue
-	// left behind, regardless of which agent ran it. GetLastTaskSession never
-	// crosses agents, so without this a handoff to a different agent had no
-	// machine-readable pointer to the previous run's work: whether the next run
-	// continued from it depended on the agent guessing a branch name. Empty on
-	// old servers, on issues with no branch-recording run yet, and for daemons
-	// that never advertised local-worktree-v1 (which is also the only path that
-	// records branch_name today).
-	PriorBranch string `json:"prior_branch,omitempty"`
 	// ModelOverride snapshots the agent's persistent OpenClaw model override at
 	// claim time. Later config edits affect subsequent claims, not this payload.
 	// Mirrors internal/daemon/types.go with the same JSON name; empty for other
