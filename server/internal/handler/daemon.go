@@ -4592,7 +4592,51 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		resp.InitiatorEmail = originator.Email
 	}
 
+	// Cross-agent handoff pointer. The resume path above is per-agent: it can
+	// only describe a run by the SAME agent, so an issue handed from a developer
+	// to a tester arrives with no machine-readable pointer to what the developer
+	// delivered, and whether the second run continues the first was up to the
+	// agent guessing a branch name. Offer the branch recorded by the newest
+	// completed run on this issue instead, whoever ran it.
+	//
+	// Skipped when PriorWorkDir already resolved: that means the same agent is
+	// continuing in its own directory, where the branch is checked out and the
+	// pointer would only add noise (and one query per claim).
+	if resp.PriorBranch == "" && resp.PriorWorkDir == "" && resp.ChatSessionID == "" &&
+		task.IssueID.Valid && requestHasClientCapability(r, protocol.DaemonCapabilityLocalWorktreeV1) {
+		resp.PriorBranch = h.resolvePriorBranch(r.Context(), *task)
+	}
+
 	return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, nil
+}
+
+// resolvePriorBranch returns the branch the newest completed run on this issue
+// delivered, across agents. Branch names are recorded only where a worktree was
+// finalized, so an empty result means "no branch was recorded" — not "nothing
+// was delivered": repo-cache (github_repo) runs leave branch_name empty.
+//
+// A completed run is required: a failed run may hold partial commits on a
+// branch, and pointing the next agent at a half-finished branch is worse than
+// letting it start from the default branch.
+func (h *Handler) resolvePriorBranch(ctx context.Context, task db.AgentTaskQueue) string {
+	// ListTasksByIssue is ordered newest first and returns whole rows, so one
+	// read answers this. Issues hold at most a few dozen tasks.
+	tasks, err := h.Queries.ListTasksByIssue(ctx, task.IssueID)
+	if err != nil {
+		slog.Warn("task claim: prior branch lookup failed; continuing without a handoff pointer",
+			"task_id", uuidToString(task.ID), "error", err)
+		return ""
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		if t.ID == task.ID || t.Status != "completed" || !t.BranchName.Valid {
+			continue
+		}
+		if branch := strings.TrimSpace(t.BranchName.String); branch != "" {
+			return branch
+		}
+	}
+	return ""
 }
 
 // worktreeClaimBlockReason returns a user-facing reason when this runtime must
