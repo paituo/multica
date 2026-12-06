@@ -68,7 +68,6 @@ func perTurnContextBlocks(task Task, opts promptOpts) string {
 	b.WriteString(buildSharedLocalDirectoryBlock(opts.sharedLocalDirectory))
 	b.WriteString(buildWorktreeReplayConflictBlock(opts.worktreeReplayConflicts))
 	b.WriteString(buildWorktreeBranchBlock(opts.worktreeBranch, opts.worktreeBase, opts.worktreeCommitsAllLeftovers))
-	b.WriteString(buildPriorBranchBlock(task))
 	if task.PriorSessionResumeUnavailable {
 		b.WriteString(sessionContinuityNoticeFor(task))
 	}
@@ -228,32 +227,6 @@ func buildWorktreeBranchBlock(branch, base string, commitsAllLeftovers bool) str
 	b.WriteString("- A delivery that is not on this branch, or no longer contains its starting commit, cannot be recorded: the task fails even though the work is done.\n\n")
 	return b.String()
 }
-
-// buildPriorBranchBlock points this run at the branch the previous completed
-// run on the issue delivered, including when that run belonged to a DIFFERENT
-// agent. The per-agent resume path cannot carry this: a handoff to another
-// agent has no shared session and no claimed worktree, so the next run used to
-// start on the default branch with no pointer to the work it was meant to
-// continue (observed live: one handoff guessed the branch name and continued,
-// another did not and silently restarted from master).
-//
-// It deliberately does NOT tell the run to check the branch out: the branch may
-// hold work unrelated to this turn, and a checkout would throw away the
-// starting point the daemon already prepared. Naming the branch and the exact
-// command leaves that decision with the run, which is the only party that
-// knows what this turn is for.
-func buildPriorBranchBlock(task Task) string {
-	branch := strings.TrimSpace(task.PriorBranch)
-	if branch == "" || task.ChatSessionID != "" {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("[Previous run on this issue]\n")
-	fmt.Fprintf(&b, "An earlier completed run on this issue delivered its work on branch `%s`. This run did not start on that branch, so its commits are not in your working tree. Inspect it with `git log --oneline %s` or `git show %s`.\n\n", branch, branch, branch)
-	fmt.Fprintf(&b, "If this task continues that work, start from it: in an existing checkout run `git fetch` and then `git checkout %s`; with no checkout yet, ask the platform for one with `multica repo checkout --ref %s`. If this task is unrelated to that branch, ignore this block — do not check it out.\n\n", branch, branch)
-	return b.String()
-}
-
 
 // BuildWorktreeDeliveryRepairPrompt is the follow-up turn the daemon runs when
 // the agent finished with its work somewhere Finalize would refuse to record.

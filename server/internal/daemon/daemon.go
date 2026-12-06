@@ -6311,16 +6311,6 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot *taskSlotLease)
 		result.Comment = "daemon shut down while task was in flight"
 	}
 
-	// Record the branch this run delivered when the backend did not report one.
-	// Local-worktree runs fill BranchName from Finalize (which knows the branch
-	// it created); repo-cache runs leave it empty even though `multica repo
-	// checkout` put their work on a branch. Without a recorded branch the server
-	// has nothing to hand the next run on this issue as a handoff pointer, which
-	// is exactly what made a cross-agent handoff depend on the agent guessing.
-	if result.BranchName == "" {
-		result.BranchName = detectDeliveredBranch(ctx, result.WorkDir, taskLog)
-	}
-
 	d.reportTaskResult(ctx, task.ID, result, taskLog)
 
 	// Write GC metadata after the task finishes so the periodic GC loop
@@ -6749,49 +6739,6 @@ func (d *Daemon) acquireLocalDirectoryLockIfNeeded(ctx context.Context, task Tas
 	}
 	taskLog.Info("local_directory: lock acquired")
 	return release, false
-}
-
-// detectDeliveredBranch asks a finished task's working directory which branch
-// it ended on. Only the local-worktree backend reports a branch itself
-// (Finalize created it); repo-cache runs leave TaskResult.BranchName empty even
-// though `multica repo checkout` put their work on a branch, so the server had
-// no branch to offer the next run on the issue.
-//
-// Best-effort and read-only. No repository, a detached HEAD, or a git failure
-// all return "" — a wrong-but-present branch is worse than none, because the
-// next run would be told to continue from it.
-func detectDeliveredBranch(ctx context.Context, workDir string, taskLog *slog.Logger) string {
-	if strings.TrimSpace(workDir) == "" {
-		return ""
-	}
-	// Repo-cache tasks nest the checkout one level down
-	// (<workdir>/<repo-label>); in-place local_directory tasks are the repo
-	// itself. Try the directory first, then one level of children.
-	candidates := []string{workDir}
-	if entries, err := os.ReadDir(workDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-				continue
-			}
-			candidates = append(candidates, filepath.Join(workDir, e.Name()))
-		}
-	}
-	for _, dir := range candidates {
-		// .git is a directory for a normal clone and a file for a linked
-		// worktree; Stat succeeds for both.
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
-			continue
-		}
-		out, err := runGitCommandContext(ctx, dir, gitCmdTimeout, "rev-parse", "--abbrev-ref", "HEAD")
-		if err != nil {
-			taskLog.Debug("branch probe failed for a finished task", "dir", dir, "error", err)
-			continue
-		}
-		if branch := strings.TrimSpace(out); branch != "" && branch != "HEAD" {
-			return branch
-		}
-	}
-	return ""
 }
 
 // reportTaskResult writes the final task disposition back to the server.
