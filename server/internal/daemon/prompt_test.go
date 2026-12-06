@@ -2353,3 +2353,35 @@ func TestPromptPointsSubIssueRunsAtTheirParent(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildPriorBranchBlock pins the cross-agent handoff pointer. The branch a
+// previous completed run delivered is the only machine-readable way the next
+// run learns what it is meant to continue; before this block existed the same
+// handoff continued in one issue and restarted from the default branch in
+// another, decided entirely by whether the agent guessed the branch name.
+func TestBuildPriorBranchBlock(t *testing.T) {
+	out := buildPriorBranchBlock(Task{PriorBranch: "agent/agent/ework-148"})
+	for _, want := range []string{
+		"[Previous run on this issue]",
+		"`agent/agent/ework-148`",
+		"git fetch",
+		"git checkout agent/agent/ework-148",
+		"multica repo checkout --ref agent/agent/ework-148",
+		"do not check it out",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("prior-branch block is missing %q:\n%s", want, out)
+		}
+	}
+
+	// No branch, and chat turns: silence. A chat turn has no issue history to
+	// continue, and an empty name would render a checkout command for "".
+	for name, task := range map[string]Task{
+		"no branch":    {},
+		"chat session": {PriorBranch: "agent/agent/x", ChatSessionID: "chat-1"},
+	} {
+		if out := buildPriorBranchBlock(task); out != "" {
+			t.Errorf("%s rendered a prior-branch block:\n%s", name, out)
+		}
+	}
+}
