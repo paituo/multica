@@ -74,36 +74,43 @@ f431603f chore(probe): 记录 worktree 续接验证原始输出      ← 第二�
 
 实测证据：133 的第四棒自己摸到分支名带了 `--ref` 接上；147 的第三棒没摸到，`base=origin/master` 断链。同一操作两种结果——这是产品级不确定。
 
-### 3.2 三处改动
+### 3.2 改动（最终形态：**只改 server，daemon 一行不动**）
+
+第一版曾同时改 daemon（`detectDeliveredBranch` 补报分支、`AgentTask` 新增 `prior_branch` 字段、`prompt.go` 注入块）。**该版已撤销**：daemon 是随客户端发布的二进制，为一条提示信息要求所有客户端升级不划算。现形态只改服务端。
 
 | # | 文件 | 改什么 |
 |---|---|---|
-| 1 | `internal/daemon/daemon.go` | 新增 `detectDeliveredBranch`，在 `reportTaskResult` 前补齐 `BranchName`：local-worktree 由 Finalize 自带，repo-cache 任务此前后端不报，这里读 `git rev-parse --abbrev-ref HEAD`（workdir 本身 + 一层子目录，detached 视为空） |
-| 2 | `internal/handler/agent.go` + `internal/handler/daemon.go` | `AgentTaskResponse` 新增 `prior_branch`；claim 收尾新增 `resolvePriorBranch`：用现成的 `ListTasksByIssue`（`created_at DESC`，整行含 `branch_name`）取**本 issue 最近一条 completed 且有分支**的任务，不限 agent。**零 schema、零 sqlc 重生成** |
-| 3 | `internal/daemon/types.go` + `internal/daemon/prompt.go` | `AgentTask` 接收 `prior_branch`；新增 `buildPriorBranchBlock` 注入每轮上下文：给出分支名 + `git fetch`/`git checkout` 与 `multica repo checkout --ref` 两条路径，并明确「与本任务无关就忽略，不要 checkout」 |
+| 1 | `internal/handler/daemon.go` | claim 收尾新增 `resolvePriorBranch`：用现成的 `ListTasksByIssue`（`created_at DESC`，整行含 `branch_name`）取**本 issue 最近一条 completed 且有分支**的任务，不限 agent；新增 `priorBranchBriefing` 生成提示块，拼进 `resp.Agent.Instructions`。**零 schema、零 sqlc 重生成** |
+| 2 | `internal/handler/prior_branch_test.go` | 新增：块内容单测（含分支名、两条命令、不许 checkout 的告诫）+ 跨 agent E2E + 无能力反例 |
+| 3 | ~~`internal/daemon/daemon.go`~~ / ~~`prompt.go`~~ / ~~`types.go`~~ | **已 revert**（`2e1969b53`、`4279a7c48`） |
+
+为什么改成文本注入：daemon 对 `agent.instructions` 是原样透传——squad leader briefing、project briefing 都走这条既有通道（`daemon.go:3541`/`3576`/`4419` 的 if/else 拼接即先例）。因此服务端拼接即可让任意版本的客户端看到这段提示，**不需要新的 wire 字段，也不需要客户端升级**。
 
 设计取舍：
 
 - **不自动 checkout**。分支可能是无关工作，自动切会丢掉 daemon 已准备好的起点；只给指针，决定权交给这一棒。
 - **只认 completed**。failed 任务的分支可能只有半成品提交，指过去比指空更糟。
 - **仅当 `PriorWorkDir` 为空时查**。同 agent 续接已有目录，不必多一次查询，也不产生噪音。
-- **能力门控** `local-worktree-v1`。老 daemon 不认这个块，跳过。
+- **能力门控** `local-worktree-v1`。没有这个能力的 daemon 不会上报 `branch_name`，查也无意义。
+
+**能力边界（必须明确）**：分支名唯一来源是 local_worktree Finalize 上报的 `branch_name`。`github_repo`（repo-cache）任务在 daemon 里从不写这个字段，不改 daemon 就拿不到——所以该模式下本节机制**不生效**，行为与改动前一致（agent 自行从默认分支起步）。要覆盖 github_repo，只能在服务端复刻 daemon 的分支命名规则（`agent/<sanitizeName(agent)>/<taskKey>`）去猜，这会把一份规则变成两处真源，且 agent 中途换分支就指错，故不做。
 
 ### 3.3 兼容性
 
 | 组合 | 行为 |
 |---|---|
-| 新 server + 新 daemon | 正常下发与注入 |
-| 新 server + 老 daemon | JSON 忽略 `prior_branch`，行为不变 |
-| 老 server + 新 daemon | 字段缺失 → 空 → 不注入 |
+| 新 server + 任意版本 daemon（含安装版） | `instructions` 里多一段提示文本，立即生效 |
+| 老 server + 任意 daemon | 无此段，行为不变 |
 
 ### 3.4 验证
 
-- `go build ./internal/handler/ ./internal/daemon/ ./pkg/...` → exit 0
-- `go test ./internal/daemon/ -run 'TestBuildPriorBranchBlock|TestBuildPrompt'` → ok
-- 新增单测 `TestBuildPriorBranchBlock`：断言块内含分支名、两条命令、忽略提示；空分支与 chat 任务输出为空串
+- `go build ./...`（server 全量，含 daemon 包）→ exit 0
+- `go test ./internal/handler/ -run TestPriorBranchBriefing` → ok
+- 新增单测 `TestPriorBranchBriefingNamesBranchAndDoesNotForceCheckout`：断言含分支名、`git checkout`、`repo checkout --ref`、「do not check it out」
+- 新增 E2E `TestClaimTask_PriorBranchReachesInstructionsAcrossAgents` / `...RequiresCapability`：前一条 completed 任务属**另一个 agent**、带 `branch_name`，claim 后断言 instructions 含该分支；不带能力时不注入
+- **E2E 本机未跑**：`go test` 报 `database not reachable`（本机无 PG，服务端在 10.1.6.137 容器内），两条 E2E 被 skip。需在有 DB 的环境补跑，这之前不要宣称「实测通过」。
 
-**未验证（必须说明）**：本机运行的是安装版 daemon（`opencode` runtime，daemon_id `01a0413c…`），不是本次编译产物。**这三处改动要在本机生效，必须重新构建并替换 daemon（以及 server 端 `prior_branch` 下发）**，否则 EWORK-148 这轮跑的是旧二进制——它之所以能续接，靠的是 local_directory 自己的 `branchOwnedBy`，与 prior_branch 无关。
+**未验证（必须说明）**：安装版 daemon 本身无需替换，但服务端改动要部署到实例才生效。EWORK-148 那轮能续接靠的是 local_directory 自己的 `branchOwnedBy`，与本节机制无关。
 
 ---
 
