@@ -62,6 +62,32 @@ export default ({ config }: ConfigContext): ExpoConfig => {
           ? (process.env.EXPO_BUNDLE_IDENTIFIER_STAGING ?? "ai.multica.mobile.staging")
           : (process.env.EXPO_BUNDLE_IDENTIFIER_DEV ?? "ai.multica.mobile.dev"),
     },
+    // Android mirrors the iOS variant scheme 1:1. A single `package` cannot cover
+    // three variants, and an application id is immutable once published, so the
+    // suffix has to be decided here rather than at build time. The values match
+    // the iOS bundleIdentifiers, so a workspace slug resolves identically on both
+    // platforms.
+    android: {
+      package: isProd
+        ? (process.env.EXPO_ANDROID_PACKAGE_PROD ?? "ai.multica.mobile")
+        : isStaging
+          ? (process.env.EXPO_ANDROID_PACKAGE_STAGING ?? "ai.multica.mobile.staging")
+          : (process.env.EXPO_ANDROID_PACKAGE_DEV ?? "ai.multica.mobile.dev"),
+      versionCode: 1,
+      // A4 — pins `android:windowSoftInputMode="adjustResize"`. Expo already
+      // generates that value; declaring it here is deliberate: with edge-to-edge
+      // forced on (API 35+), the alternative `pan` mode would scroll the whole
+      // window and hide the composer's context. Pinning keeps a future template
+      // default change from silently altering keyboard behaviour, which no test
+      // would catch.
+      softwareKeyboardLayoutMode: "resize",
+      // A6 — keeps `android:enableOnBackInvokedCallback="false"`. Also Expo's
+      // current default, pinned for the same reason: the app delegates back to
+      // React Navigation (screen pops, modal dismissal). Predictive back runs the
+      // system animation *before* JS decides whether to consume the gesture, which
+      // produces a visible "preview then snap back" flicker on every back swipe.
+      predictiveBackGestureEnabled: false,
+    },
     plugins: [
       "expo-router",
       "expo-image",
@@ -93,6 +119,14 @@ export default ({ config }: ConfigContext): ExpoConfig => {
           },
         },
       ],
+      // A11 — pins NDK 27.1 and forces fbjni 0.7.0 as a pair. Both constants live
+      // in the plugin so they can only be changed together: bumping one alone
+      // leaves a mismatched pair (fbjni 0.8.1 is built against NDK r28/libc++19 and
+      // cannot resolve `__cxa_init_primary_exception` against 27.1's
+      // libc++_shared.so), which reproduces the startup crash.
+      // The alternative — hand-editing android/app/build.gradle — is erased by the
+      // next `expo prebuild --clean`, since android/ is generated and gitignored.
+      "./plugins/with-android-toolchain-pin",
     ],
     extra: { APP_ENV: env },
   };
