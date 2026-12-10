@@ -26,7 +26,9 @@ export default function IssueLabelPickerRoute() {
   const attachLabel = useAttachLabel(id);
   const detachLabel = useDetachLabel(id);
   const createLabel = useCreateLabel();
-  const query = useNativeSearchBar(t("picker.search_labels"), { autoFocus: true });
+  const { query, searchBar } = useNativeSearchBar(t("picker.search_labels"), {
+    autoFocus: true,
+  });
 
   // Synchronous lock to prevent double-submit on rapid taps on the Create
   // row before React state updates — mirrors web's `creatingRef` pattern in
@@ -36,26 +38,29 @@ export default function IssueLabelPickerRoute() {
   const attached = issue?.labels ?? [];
 
   return (
-    <LabelPickerBody
-      attached={attached}
-      query={query}
-      onAttach={(label) => attachLabel.mutate({ label })}
-      onDetach={(labelId) => detachLabel.mutate({ labelId })}
-      onCreate={(name, color) => {
-        if (creatingRef.current) return;
-        creatingRef.current = true;
-        createLabel.mutate(
-          { name, color },
-          {
-            onSuccess: (label) => {
-              attachLabel.mutate({ label });
+    <>
+      {searchBar}
+      <LabelPickerBody
+        attached={attached}
+        query={query}
+        onAttach={(label) => attachLabel.mutate({ label })}
+        onDetach={(labelId) => detachLabel.mutate({ labelId })}
+        onCreate={(name, color) => {
+          if (creatingRef.current) return;
+          creatingRef.current = true;
+          createLabel.mutate(
+            { name, color },
+            {
+              onSuccess: (label) => {
+                attachLabel.mutate({ label });
+              },
+              onSettled: () => {
+                creatingRef.current = false;
+              },
             },
-            onSettled: () => {
-              creatingRef.current = false;
-            },
-          },
-        );
-      }}
-    />
+          );
+        }}
+      />
+    </>
   );
 }

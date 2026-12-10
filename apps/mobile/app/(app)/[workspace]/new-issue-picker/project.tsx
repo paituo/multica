@@ -13,16 +13,21 @@ export default function NewIssueProjectPickerRoute() {
   const { t } = useT("issues");
   const project = useNewIssueDraftStore((s) => s.project);
   const setProject = useNewIssueDraftStore((s) => s.setProject);
-  const query = useNativeSearchBar(t("picker.search_projects"), { autoFocus: true });
+  const { query, searchBar } = useNativeSearchBar(t("picker.search_projects"), {
+    autoFocus: true,
+  });
 
   return (
-    <ProjectPickerBody
-      value={project}
-      query={query}
-      onChange={(next) => {
-        setProject(next);
-        router.back();
-      }}
-    />
+    <>
+      {searchBar}
+      <ProjectPickerBody
+        value={project}
+        query={query}
+        onChange={(next) => {
+          setProject(next);
+          router.back();
+        }}
+      />
+    </>
   );
 }

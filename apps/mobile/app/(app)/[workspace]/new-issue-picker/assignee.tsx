@@ -14,16 +14,21 @@ export default function NewIssueAssigneePickerRoute() {
   const { t } = useT("issues");
   const assignee = useNewIssueDraftStore((s) => s.assignee);
   const setAssignee = useNewIssueDraftStore((s) => s.setAssignee);
-  const query = useNativeSearchBar(t("picker.search_people"), { autoFocus: true });
+  const { query, searchBar } = useNativeSearchBar(t("picker.search_people"), {
+    autoFocus: true,
+  });
 
   return (
-    <AssigneePickerBody
-      value={assignee}
-      query={query}
-      onChange={(next) => {
-        setAssignee(next);
-        router.back();
-      }}
-    />
+    <>
+      {searchBar}
+      <AssigneePickerBody
+        value={assignee}
+        query={query}
+        onChange={(next) => {
+          setAssignee(next);
+          router.back();
+        }}
+      />
+    </>
   );
 }

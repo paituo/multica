@@ -19,7 +19,9 @@ export default function IssueAssigneePickerRoute() {
   const wsId = useWorkspaceStore((s) => s.currentWorkspaceId);
   const { data: issue } = useQuery(issueDetailOptions(wsId, id));
   const updateIssue = useUpdateIssue(id);
-  const query = useNativeSearchBar(t("picker.search_people"), { autoFocus: true });
+  const { query, searchBar } = useNativeSearchBar(t("picker.search_people"), {
+    autoFocus: true,
+  });
 
   const value =
     issue?.assignee_type && issue?.assignee_id
@@ -27,20 +29,23 @@ export default function IssueAssigneePickerRoute() {
       : null;
 
   return (
-    <AssigneePickerBody
-      value={value}
-      query={query}
-      onChange={(next) => {
-        if (next === null) {
-          updateIssue.mutate({ assignee_type: null, assignee_id: null });
-        } else {
-          updateIssue.mutate({
-            assignee_type: next.type,
-            assignee_id: next.id,
-          });
-        }
-        router.back();
-      }}
-    />
+    <>
+      {searchBar}
+      <AssigneePickerBody
+        value={value}
+        query={query}
+        onChange={(next) => {
+          if (next === null) {
+            updateIssue.mutate({ assignee_type: null, assignee_id: null });
+          } else {
+            updateIssue.mutate({
+              assignee_type: next.type,
+              assignee_id: next.id,
+            });
+          }
+          router.back();
+        }}
+      />
+    </>
   );
 }

@@ -21,7 +21,9 @@ export default function IssueProjectPickerRoute() {
   const { data: issue } = useQuery(issueDetailOptions(wsId, id));
   const { data: projects = [] } = useQuery(projectListOptions(wsId));
   const updateIssue = useUpdateIssue(id);
-  const query = useNativeSearchBar(t("picker.search_projects"), { autoFocus: true });
+  const { query, searchBar } = useNativeSearchBar(t("picker.search_projects"), {
+    autoFocus: true,
+  });
 
   const project = useMemo(
     () => findProject(projects, issue?.project_id ?? null),
@@ -29,13 +31,16 @@ export default function IssueProjectPickerRoute() {
   );
 
   return (
-    <ProjectPickerBody
-      value={project ?? null}
-      query={query}
-      onChange={(next) => {
-        updateIssue.mutate({ project_id: next?.id ?? null });
-        router.back();
-      }}
-    />
+    <>
+      {searchBar}
+      <ProjectPickerBody
+        value={project ?? null}
+        query={query}
+        onChange={(next) => {
+          updateIssue.mutate({ project_id: next?.id ?? null });
+          router.back();
+        }}
+      />
+    </>
   );
 }

@@ -18,7 +18,7 @@ export default function ProjectLeadPickerRoute() {
   const wsId = useWorkspaceStore((s) => s.currentWorkspaceId);
   const { data: project } = useQuery(projectDetailOptions(wsId, id));
   const updateProject = useUpdateProject(id);
-  const query = useNativeSearchBar(t("picker.search_members_agents"), {
+  const { query, searchBar } = useNativeSearchBar(t("picker.search_members_agents"), {
     autoFocus: true,
   });
 
@@ -28,17 +28,20 @@ export default function ProjectLeadPickerRoute() {
       : null;
 
   return (
-    <ProjectLeadPickerBody
-      value={value}
-      query={query}
-      onChange={(next) => {
-        if (next === null) {
-          updateProject.mutate({ lead_type: null, lead_id: null });
-        } else {
-          updateProject.mutate({ lead_type: next.type, lead_id: next.id });
-        }
-        router.back();
-      }}
-    />
+    <>
+      {searchBar}
+      <ProjectLeadPickerBody
+        value={value}
+        query={query}
+        onChange={(next) => {
+          if (next === null) {
+            updateProject.mutate({ lead_type: null, lead_id: null });
+          } else {
+            updateProject.mutate({ lead_type: next.type, lead_id: next.id });
+          }
+          router.back();
+        }}
+      />
+    </>
   );
 }

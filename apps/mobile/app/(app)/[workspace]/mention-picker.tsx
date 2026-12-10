@@ -31,6 +31,11 @@ export default function MentionPickerRoute() {
     mode === "chat"
       ? t("picker.reference_issue")
       : t("picker.search_people_issues");
-  const query = useNativeSearchBar(placeholder, { autoFocus: true });
-  return <MentionPickerBody mode={mode} query={query} />;
+  const { query, searchBar } = useNativeSearchBar(placeholder, { autoFocus: true });
+  return (
+    <>
+      {searchBar}
+      <MentionPickerBody mode={mode} query={query} />
+    </>
+  );
 }
