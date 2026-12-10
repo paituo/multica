@@ -3,10 +3,12 @@
  * while the sheet is visible. Reply targets the inline composer.
  *
  * Present nested reaction sheets from the outer sheet's completion callback;
- * iOS cannot present the next ActionSheet while the first is dismissing.
+ * iOS cannot present the next ActionSheet while the first is dismissing. On
+ * Android the `lib/action-sheet` host dismisses the parent before invoking the
+ * callback, so the nested sheet lands on a clean stack.
  */
 import { useCallback, useState } from "react";
-import { ActionSheetIOS, Alert } from "react-native";
+import { Alert } from "react-native";
 import { router } from "expo-router";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
@@ -24,6 +26,7 @@ import {
   useToggleCommentReaction,
 } from "@/data/mutations/issues";
 import { appConfigOptions } from "@/data/queries/billing";
+import { showActionSheet } from "@/lib/action-sheet";
 import { QUICK_EMOJIS } from "@/lib/quick-emojis";
 import { i18n, useT } from "@/lib/i18n";
 
@@ -98,7 +101,7 @@ export function useCommentLongPress(
       ? actions.findIndex((a) => a.kind === "delete")
       : undefined;
 
-    ActionSheetIOS.showActionSheetWithOptions(
+    showActionSheet(
       {
         options,
         cancelButtonIndex,
@@ -229,7 +232,7 @@ function presentReactSheet(args: {
   ];
   const cancelButtonIndex = options.length - 1;
 
-  ActionSheetIOS.showActionSheetWithOptions(
+  showActionSheet(
     { options, cancelButtonIndex },
     (i) => {
       if (i === cancelButtonIndex) return;
