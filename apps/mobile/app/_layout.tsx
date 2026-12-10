@@ -9,6 +9,7 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { PortalHost } from "@rn-primitives/portal";
+import { ActionSheetHost } from "@/components/ui/action-sheet-host";
 import { api } from "@/data/api";
 import { maybeRenewSession } from "@/data/session-renewal";
 import { queryClient } from "@/data/query-client";
@@ -98,6 +99,10 @@ export default function RootLayout() {
                         <Stack.Screen name="(app)" />
                       </Stack>
                       <PortalHost />
+                      {/* Android/web replacement for ActionSheetIOS; renders
+                          nothing on iOS (showActionSheet passes straight
+                          through to the native module there). */}
+                      <ActionSheetHost />
                     </LightboxProvider>
                   </SessionActivityBoundary>
                 </AuthInitializer>
