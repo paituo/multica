@@ -1151,6 +1151,12 @@ if (!is.dev && !INSTANCE) {
             `Multica.exe --instance=${plan.targetInstance}\n\n` +
             `The original directory was kept as ${plan.backupUserDataPath}.`,
         };
+        if (result.warnings.length > 0) {
+          // The copy succeeded but the originals could not be parked (another
+          // process holds a handle). Say so: otherwise the user is left with
+          // two directories that both claim the same server, and no hint why.
+          migrationNotice.body += `\n\nWarnings:\n${result.warnings.join("\n")}`;
+        }
       }
     }
   }
