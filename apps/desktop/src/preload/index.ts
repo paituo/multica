@@ -1,6 +1,12 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { electronAPI } from "@electron-toolkit/preload";
 import type { RuntimeConfigResult } from "../shared/runtime-config";
+import type {
+  AddInstanceRequest,
+  CurrentInstanceInfo,
+  RecordLoginPayload,
+  RemoveInstanceRequest,
+} from "../shared/instance-api";
 import type { FreezeBreadcrumb } from "../shared/freeze-breadcrumb";
 import type {
   ManualUpdateCheckResult,
@@ -264,6 +270,20 @@ const desktopAPI = {
   },
   /** Validated runtime endpoint config, or a blocking config error. */
   runtimeConfig,
+  /** Server picker: the instances this machine has signed into. */
+  instances: {
+    list: () => ipcRenderer.invoke("instances:list"),
+    add: (request: AddInstanceRequest) =>
+      ipcRenderer.invoke("instances:add", request),
+    remove: (request: RemoveInstanceRequest) =>
+      ipcRenderer.invoke("instances:remove", request),
+    use: (request: { instance: string }) =>
+      ipcRenderer.invoke("instances:use", request),
+    recordLogin: (payload: RecordLoginPayload) =>
+      ipcRenderer.invoke("instances:record-login", payload),
+    current: (): CurrentInstanceInfo =>
+      ipcRenderer.sendSync("instances:current") as CurrentInstanceInfo,
+  },
   /** Identifies whether this renderer owns the main tabbed window or a
    *  dedicated issue window, parsed from validated launch arguments. */
   windowContext,

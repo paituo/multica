@@ -11,6 +11,7 @@ import {
 } from "electron";
 import { homedir } from "os";
 import { join } from "path";
+import { rm } from "fs/promises";
 import { pathToFileURL } from "url";
 import { electronApp, optimizer, is } from "@electron-toolkit/utils";
 import fixPath from "fix-path";
@@ -71,7 +72,11 @@ import {
 } from "./daemon-tray";
 import { createRendererWebPreferences } from "./renderer-web-preferences";
 import { getAppVersion } from "./app-version";
-import { loadRuntimeConfig } from "./runtime-config-loader";
+import {
+  desktopConfigPath,
+  loadRuntimeConfig,
+} from "./runtime-config-loader";
+import { OFFICIAL_API_URL } from "../shared/runtime-config";
 import type { RuntimeConfigResult } from "../shared/runtime-config";
 import {
   RENDERER_ROUTE_CONTEXT_CHANNEL,
@@ -85,6 +90,27 @@ import {
 } from "./renderer-recovery";
 import { createBestEffortDevLog } from "./dev-log";
 import { ignoreBrokenStdio } from "./stdio-guard";
+import { CLI_USAGE, parseCliArgs } from "./cli-args";
+import { isInstanceRunning, startHeartbeat } from "./instance-heartbeat";
+import { probeHealth } from "./instance-probe";
+import {
+  DEFAULT_INSTANCE_KEY,
+  registryPath,
+  saveRecord,
+} from "./instance-registry";
+import {
+  addInstance,
+  instanceKey,
+  listInstances,
+  recordLogin,
+  relaunchArgsFor,
+  removeInstance,
+  useInstance,
+  type AddInstanceRequest,
+  type InstanceDeps,
+  type RemoveInstanceRequest,
+} from "./instance-service";
+import { applyMigration, planMigration } from "./migration";
 import { appendMissingPathDirs } from "./path-fallback";
 import {
   writeFreezeBreadcrumb,
@@ -140,7 +166,7 @@ import {
 import { AuthSessionCoordinator } from "./auth-session-coordinator";
 import { PendingDesktopAuthManager } from "./auth-deep-link";
 import { MainWindowRegistry } from "./main-window-registry";
-import { markPortableBuild, resolveAppIdentity } from "./portable-identity";
+import { instanceDirName, markPortableBuild, resolveAppIdentity } from "./portable-identity";
 import {
   NotificationGate,
   parseNativeNotificationPayload,
@@ -301,6 +327,9 @@ let runtimeConfigResult: RuntimeConfigResult = {
   ok: false,
   error: { message: "Runtime config has not loaded yet" },
 };
+
+/** Stops the instance liveness beacon; set once the app is ready. */
+let stopHeartbeat: (() => void) | null = null;
 
 // --- Deep link helpers ---------------------------------------------------
 
@@ -1042,12 +1071,90 @@ function createExplorerWindow(context: ExplorerWindowContext): void {
 //   preview → "Multica Preview", the portable build that must run *beside*
 //             an installed client rather than replace it
 //   stable  → "Multica", Electron's default userData, untouched
+//
+// `--instance=<name>` adds one more dimension: it gives the process its own
+// userData directory (`Multica-<name>`), so several shortcuts can each point
+// at a different server without fighting over the single-instance lock.
+const CLI = parseCliArgs(process.argv.slice(1));
+
+if (CLI.args.help) {
+  process.stdout.write(`${CLI_USAGE}\n`);
+  app.exit(0);
+}
+if (CLI.errors.length > 0) {
+  // Refusing is deliberate: silently dropping a bad --instance would start
+  // this process in the shared default profile and collide with an installed
+  // client instead of doing what the shortcut asked for.
+  dialog.showErrorBox("Invalid command line", CLI.errors.join("\n"));
+  app.exit(1);
+}
+
+const INSTANCE = CLI.args.instance;
+const APP_DATA_PATH = app.getPath("appData");
+
 const APP_IDENTITY = resolveAppIdentity({
   isDev: is.dev,
   portable: PORTABLE_BUILD,
-  appDataPath: app.getPath("appData"),
+  appDataPath: APP_DATA_PATH,
   devSuffix: process.env.DESKTOP_APP_SUFFIX,
+  instance: INSTANCE,
 });
+
+// The directory this process will own. `null` userDataPath means Electron's
+// default (`appData/Multica`), which is also what instanceDirName(null) gives.
+const USER_DATA_PATH =
+  APP_IDENTITY.userDataPath ?? join(APP_DATA_PATH, instanceDirName(null));
+
+// --- Legacy configuration migration --------------------------------------
+// Runs before `setPath`/`ready` so Electron has not opened a LevelDB in either
+// directory yet. Only the default instance migrates: a named instance is
+// created directly by `--instance` and has nothing to inherit.
+let migrationNotice: { title: string; body: string } | null = null;
+if (!is.dev && !INSTANCE) {
+  const plan = planMigration({
+    configPath: desktopConfigPath(),
+    appDataPath: APP_DATA_PATH,
+  });
+  if (plan.needed) {
+    if (CLI.args.dryRunMigrate) {
+      migrationNotice = {
+        title: "Migration preview",
+        body: [
+          `Legacy server: ${plan.legacyApiUrl}`,
+          `Would move:    ${plan.legacyUserDataPath}`,
+          `Would create:  ${plan.targetUserDataPath}`,
+          `Would keep at: ${plan.backupUserDataPath}`,
+        ].join("\n"),
+      };
+    } else {
+      const result = applyMigration(plan, {
+        migrateSession: CLI.args.migrateSession,
+      });
+      if (result.applied && plan.targetInstance && plan.legacyApiUrl) {
+        // Register the relocated instance so it shows up in the picker after
+        // the restart-free fallthrough below.
+        void saveRecord({
+          instance: plan.targetInstance,
+          apiUrl: plan.legacyApiUrl,
+          email: null,
+          name: null,
+          lastUsedAt: Date.now(),
+          pending: true,
+          unreachable: false,
+        });
+        migrationNotice = {
+          title: "Server moved to its own instance",
+          body:
+            `This client now uses the hosted service (${OFFICIAL_API_URL}).\n\n` +
+            `Your previous server ${plan.legacyApiUrl} was moved to instance ` +
+            `"${plan.targetInstance}". Launch it with:\n\n` +
+            `Multica.exe --instance=${plan.targetInstance}\n\n` +
+            `The original directory was kept as ${plan.backupUserDataPath}.`,
+        };
+      }
+    }
+  }
+}
 
 // Published for modules that must not import this entry module (daemon-manager,
 // updater). Must happen before `whenReady`.
@@ -1065,14 +1172,21 @@ if (APP_IDENTITY.userDataPath) {
 }
 
 // --- Protocol registration -----------------------------------------------
-
-if (process.defaultApp) {
-  // In dev, register with the path to the electron binary + app path
-  app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [
-    app.getAppPath(),
-  ]);
-} else {
-  app.setAsDefaultProtocolClient(PROTOCOL);
+//
+// Only the default instance claims `multica://`. Protocol registration is a
+// single OS-level value pointing at one executable: a named instance claiming
+// it would steal deep links from the default one, breaking Google sign-in and
+// "open in desktop" for everybody. Named instances sign in with a verification
+// code instead, which needs no callback.
+if (!INSTANCE) {
+  if (process.defaultApp) {
+    // In dev, register with the path to the electron binary + app path
+    app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [
+      app.getAppPath(),
+    ]);
+  } else {
+    app.setAsDefaultProtocolClient(PROTOCOL);
+  }
 }
 
 // --- Single instance lock ------------------------------------------------
@@ -1135,7 +1249,33 @@ if (!gotTheLock) {
         wsUrl: viteEnv.VITE_WS_URL,
         appUrl: viteEnv.VITE_APP_URL,
       },
+      // An explicit `--server-url` outranks everything else: the shortcut is
+      // the user's most recent statement of intent.
+      cliServerUrl: CLI.args.serverUrl,
+      // A named instance keeps its address inside its own userData, so two
+      // instances cannot overwrite each other's server.
+      configPath: INSTANCE ? join(USER_DATA_PATH, "desktop.json") : undefined,
     });
+
+    // Liveness beacon for the server picker in other windows. Started before
+    // any window exists so the first paint already sees a fresh heartbeat.
+    stopHeartbeat = startHeartbeat(USER_DATA_PATH);
+    // Clear the beacon on the way out so the picker in another window does not
+    // have to wait out the stale window after a clean exit.
+    app.once("will-quit", () => stopHeartbeat?.());
+
+    if (migrationNotice) {
+      // Deliberately modal and one-shot: a silent relocation would look like
+      // the client lost the user's server and their login with it.
+      void dialog.showMessageBox({
+        type: "info",
+        title: migrationNotice.title,
+        message: migrationNotice.title,
+        detail: migrationNotice.body,
+        buttons: ["OK"],
+      });
+      migrationNotice = null;
+    }
 
     // Distinct AppUserModelID per build so Windows groups the preview window
     // apart from an installed 0.14.0 client sitting in the same taskbar.
@@ -1254,6 +1394,67 @@ if (!gotTheLock) {
     // blocking error and must not silently fall back to the cloud defaults.
     ipcMain.on("runtime-config:get", (event) => {
       event.returnValue = runtimeConfigResult;
+    });
+
+    // --- Instance registry (server picker) ---------------------------------
+    //
+    // The renderer can read the list, add/remove entries, and ask to switch.
+    // Switching is the one mutation that cannot be applied in place: the API
+    // base URL is fixed for the lifetime of the process, so the only correct
+    // answer is to relaunch into the other instance.
+    const instanceDeps = (): InstanceDeps => ({
+      registryPath: registryPath(),
+      appDataPath: APP_DATA_PATH,
+      currentInstance: INSTANCE,
+      isRunning: (path) => isInstanceRunning(path),
+    });
+
+    ipcMain.handle("instances:list", () => listInstances(instanceDeps()));
+
+    ipcMain.handle("instances:add", (_event, request: AddInstanceRequest) =>
+      addInstance(request, {
+        ...instanceDeps(),
+        probe: (apiUrl) => probeHealth(apiUrl),
+      }),
+    );
+
+    ipcMain.handle("instances:remove", (_event, request: RemoveInstanceRequest) =>
+      removeInstance(request, {
+        ...instanceDeps(),
+        removeDir: (path) => rm(path, { recursive: true, force: true }),
+      }),
+    );
+
+    ipcMain.handle("instances:use", async (_event, request: { instance: string }) => {
+      const result = await useInstance(request, instanceDeps());
+      if (result.ok && result.relaunch) {
+        const target =
+          request.instance === DEFAULT_INSTANCE_KEY ? null : request.instance;
+        // Chromium's switches are carried over verbatim; dropping them would
+        // make the next launch behave differently from this one.
+        app.relaunch({
+          args: relaunchArgsFor(target, process.argv.slice(1)),
+        });
+        app.exit(0);
+      }
+      return result;
+    });
+
+    ipcMain.handle(
+      "instances:record-login",
+      (_event, payload: { email: string | null; name: string | null }) =>
+        recordLogin(payload, {
+          registryPath: registryPath(),
+          currentInstance: INSTANCE,
+          apiUrl: runtimeConfigResult.ok ? runtimeConfigResult.config.apiUrl : "",
+        }),
+    );
+
+    ipcMain.on("instances:current", (event) => {
+      event.returnValue = {
+        instance: instanceKey(INSTANCE),
+        name: APP_IDENTITY.name,
+      };
     });
 
     const devToolbarToggle = installDevToolbarToggle({
