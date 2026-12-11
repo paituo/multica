@@ -6,6 +6,7 @@ import {
   CANARY_APP_NAME,
   PREVIEW_APP_NAME,
   STABLE_APP_NAME,
+  instanceDirName,
   isPortableBuild,
   markPortableBuild,
   resolveAppIdentity,
@@ -97,6 +98,77 @@ describe("resolveAppIdentity", () => {
         .userDataPath,
     ];
     expect(new Set(paths).size).toBe(paths.length);
+  });
+});
+
+describe("named instances", () => {
+  it("maps the default instance to the untouched stable identity", () => {
+    // Upgrading in place must not move an existing install: null here means
+    // Electron keeps using appData/Multica.
+    const identity = resolveAppIdentity({
+      isDev: false,
+      portable: false,
+      appDataPath: APPDATA,
+      instance: null,
+    });
+    expect(identity.userDataPath).toBeNull();
+    expect(identity.appUserModelId).toBe("ai.multica.desktop");
+  });
+
+  it("gives each instance its own directory, title, and AUMID", () => {
+    const work = resolveAppIdentity({
+      isDev: false,
+      portable: false,
+      appDataPath: APPDATA,
+      instance: "work",
+    });
+    const lab = resolveAppIdentity({
+      isDev: false,
+      portable: false,
+      appDataPath: APPDATA,
+      instance: "lab",
+    });
+    expect(work.userDataPath).toBe(`${APPDATA}\\${STABLE_APP_NAME}-work`);
+    expect(work.appUserModelId).toBe("ai.multica.desktop.work");
+    expect(work.name).not.toBe(lab.name);
+    // Distinct userData paths are what keep requestSingleInstanceLock from
+    // making the second shortcut silently quit.
+    expect(work.userDataPath).not.toBe(lab.userDataPath);
+  });
+
+  it("suffixes the canary directory for a named dev instance", () => {
+    const identity = resolveAppIdentity({
+      isDev: true,
+      portable: false,
+      appDataPath: APPDATA,
+      instance: "work",
+    });
+    expect(identity.name).toBe(`${CANARY_APP_NAME} (work)`);
+    expect(identity.userDataPath).toBe(`${APPDATA}\\${CANARY_APP_NAME} (work)`);
+  });
+
+  it("keeps the portable build on its fixed namespace", () => {
+    // A portable build must sit beside the installed client; inheriting an
+    // instance name would collide with a real instance's directory.
+    const identity = resolveAppIdentity({
+      isDev: false,
+      portable: true,
+      appDataPath: APPDATA,
+      instance: "work",
+    });
+    expect(identity.userDataPath).toBe(`${APPDATA}\\${PREVIEW_APP_NAME}`);
+  });
+});
+
+describe("instanceDirName", () => {
+  it("returns the bare app name for the default instance", () => {
+    expect(instanceDirName(null)).toBe(STABLE_APP_NAME);
+  });
+
+  it("prefixes named instances", () => {
+    expect(instanceDirName("10.1.6.137-3100")).toBe(
+      `${STABLE_APP_NAME}-10.1.6.137-3100`,
+    );
   });
 });
 

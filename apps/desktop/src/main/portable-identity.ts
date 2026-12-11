@@ -47,19 +47,35 @@ export interface IdentityInput {
   appDataPath: string;
   /** `DESKTOP_APP_SUFFIX`, letting parallel worktrees run dev side by side. */
   devSuffix?: string;
+  /**
+   * `--instance` name. `null` means the default instance, which owns the
+   * historical `appData/Multica` directory so an in-place upgrade keeps its
+   * window state and login.
+   */
+  instance?: string | null;
 }
 
 const STABLE_AUMID = "ai.multica.desktop";
 const DEV_AUMID = "ai.multica.desktop.dev";
 const PREVIEW_AUMID = "ai.multica.desktop.preview";
 
+/**
+ * userData directory for an instance. Single definition on purpose: the
+ * registry, the migration step, and this function must agree, or an instance
+ * would be created in one place and looked up in another.
+ */
+export function instanceDirName(instance: string | null): string {
+  return instance ? `${STABLE_APP_NAME}-${instance}` : STABLE_APP_NAME;
+}
+
 export function resolveAppIdentity(input: IdentityInput): AppIdentity {
-  const { isDev, portable, appDataPath, devSuffix } = input;
+  const { isDev, portable, appDataPath, devSuffix, instance } = input;
 
   // Dev wins over portable: a dev run is never packaged, so there is nothing
   // to coexist with — and `pnpm dev` must keep landing in "Multica Canary".
   if (isDev) {
-    const name = devSuffix ? `${CANARY_APP_NAME} ${devSuffix}` : CANARY_APP_NAME;
+    const base = devSuffix ? `${CANARY_APP_NAME} ${devSuffix}` : CANARY_APP_NAME;
+    const name = instance ? `${base} (${instance})` : base;
     return {
       name,
       userDataPath: join(appDataPath, name),
@@ -74,6 +90,18 @@ export function resolveAppIdentity(input: IdentityInput): AppIdentity {
       userDataPath: join(appDataPath, PREVIEW_APP_NAME),
       portable: true,
       appUserModelId: PREVIEW_AUMID,
+    };
+  }
+
+  // Named instance: its own directory, window title, and taskbar identity, so
+  // two shortcuts pointing at two servers never merge into one window group
+  // and never fight over the single-instance lock (which keys off userData).
+  if (instance) {
+    return {
+      name: `${STABLE_APP_NAME} (${instance})`,
+      userDataPath: join(appDataPath, instanceDirName(instance)),
+      portable: false,
+      appUserModelId: `${STABLE_AUMID}.${instance}`,
     };
   }
 
