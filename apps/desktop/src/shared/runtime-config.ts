@@ -82,6 +82,60 @@ export function parseRuntimeConfig(raw: string): RuntimeConfig {
   };
 }
 
+/**
+ * The hosted service. An instance pointed at this URL is the "default" one:
+ * it keeps the historical `appData/Multica` userData directory and never
+ * derives a slugged sibling, so an upgrade in place finds its own profile.
+ */
+export const OFFICIAL_API_URL = DEFAULT_RUNTIME_CONFIG.apiUrl;
+
+/**
+ * True when `apiUrl` addresses the hosted service. Trailing slashes and
+ * casing are noise here — `normalizeHttpUrl` already strips the former, and
+ * comparing the normalized forms keeps `HTTPS://API.MULTICA.AI` official.
+ */
+export function isOfficialServer(apiUrl: string): boolean {
+  try {
+    return normalizeHttpUrl(apiUrl, "apiUrl").toLowerCase() === OFFICIAL_API_URL;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Filesystem-safe discriminator for a server address, used to derive userData
+ * directory names (`Multica-<slug>`).
+ *
+ *   https://api.multica.ai      → api-multica-ai
+ *   http://10.1.6.137:3100      → 10-1-6-137-3100
+ *
+ * The port is part of the slug: two instances of one host on different ports
+ * are different servers with separate accounts.
+ */
+export function serverSlug(apiUrl: string): string {
+  let host: string;
+  try {
+    host = new URL(apiUrl.trim()).host;
+  } catch {
+    return "local";
+  }
+  const slug = host
+    .toLowerCase()
+    .replace(/[:._]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "local";
+}
+
+export function runtimeConfigFromApiUrl(apiUrl: string): RuntimeConfig {
+  const normalized = normalizeHttpUrl(apiUrl, "apiUrl");
+  return {
+    schemaVersion: 1,
+    apiUrl: normalized,
+    wsUrl: deriveWsUrl(normalized),
+    appUrl: deriveAppUrl(normalized),
+  };
+}
+
 export function deriveWsUrl(apiUrl: string): string {
   const url = new URL(apiUrl);
   if (url.protocol === "https:") url.protocol = "wss:";

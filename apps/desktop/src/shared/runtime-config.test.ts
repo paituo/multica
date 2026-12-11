@@ -2,8 +2,10 @@
 import { describe, expect, it } from "vitest";
 import {
   deriveWsUrl,
+  isOfficialServer,
   parseRuntimeConfig,
   runtimeConfigFromDevEnv,
+  serverSlug,
 } from "./runtime-config";
 
 describe("runtime config", () => {
@@ -138,5 +140,58 @@ describe("runtime config", () => {
       wsUrl: "wss://api.test.multica.ai/ws",
       appUrl: "https://staging.multica.ai",
     });
+  });
+});
+
+describe("serverSlug", () => {
+  it("turns dots and the port separator into dashes", () => {
+    // The slug becomes a directory name (`Multica-<slug>`), so anything the
+    // filesystem dislikes must be replaced — `:` is illegal on Windows.
+    expect(serverSlug("http://10.1.6.137:3100")).toBe("10-1-6-137-3100");
+  });
+
+  it("keeps hosts without a port readable", () => {
+    expect(serverSlug("https://api.multica.ai")).toBe("api-multica-ai");
+  });
+
+  it("is case-insensitive and ignores trailing slashes", () => {
+    expect(serverSlug("HTTPS://API.Multica.AI/")).toBe("api-multica-ai");
+  });
+
+  it("keys distinct ports apart", () => {
+    // Two daemons of one host on different ports are distinct servers with
+    // separate accounts; collapsing them would share one userData directory.
+    expect(serverSlug("http://10.1.6.137:3100")).not.toBe(
+      serverSlug("http://10.1.6.137:3180"),
+    );
+  });
+
+  it("falls back to a literal for unparseable input", () => {
+    expect(serverSlug("not a url")).toBe("local");
+    expect(serverSlug("")).toBe("local");
+  });
+});
+
+describe("isOfficialServer", () => {
+  it("accepts the hosted API URL with cosmetic noise", () => {
+    expect(isOfficialServer("https://api.multica.ai")).toBe(true);
+    expect(isOfficialServer("https://api.multica.ai/")).toBe(true);
+    expect(isOfficialServer("HTTPS://API.MULTICA.AI")).toBe(true);
+  });
+
+  it("rejects self-hosted addresses", () => {
+    expect(isOfficialServer("http://10.1.6.137:3100")).toBe(false);
+    expect(isOfficialServer("https://api.test.multica.ai")).toBe(false);
+  });
+
+  it("rejects the plain-http form of the hosted host", () => {
+    // `http://api.multica.ai` is a different trust boundary (no TLS), so it
+    // must not inherit the official instance's userData directory.
+    expect(isOfficialServer("http://api.multica.ai")).toBe(false);
+  });
+
+  it("rejects garbage instead of throwing", () => {
+    expect(isOfficialServer("nope")).toBe(false);
+    expect(isOfficialServer("")).toBe(false);
   });
 });
