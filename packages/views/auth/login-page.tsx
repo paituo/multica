@@ -81,6 +81,12 @@ interface LoginPageProps {
    *  app?" prompt; desktop omits it (a download prompt inside the app
    *  would be absurd). */
   extra?: ReactNode;
+  /**
+   * Slot rendered above the card, in the same column width. The desktop shell
+   * uses it for the server selector, which must sit outside the card so its
+   * dropdown is not clipped by the card's overflow. Omitted by web/mobile.
+   */
+  header?: ReactNode;
 }
 
 // Component
@@ -93,6 +99,7 @@ export function LoginPage({
   onTokenObtained,
   onGoogleLogin,
   extra,
+  header,
 }: LoginPageProps) {
   const { t } = useT("auth");
   const qc = useQueryClient();
@@ -337,6 +344,7 @@ export function LoginPage({
 
   return (
     <div className="flex min-h-svh flex-col items-center justify-center gap-6">
+      {header && <div className="w-full max-w-sm">{header}</div>}
       <Card className="w-full max-w-sm py-0" data-slot="login-card">
         <AnimatedHeight>
           <motion.div

@@ -41,6 +41,7 @@ import { DesktopClientUsageReporter } from "./platform/client-usage-reporter";
 import { DiagnosticRouteReporter } from "./platform/diagnostic-route-reporter";
 import { flushFreezeBreadcrumb } from "./freeze-flush";
 import { DesktopAuthSessionBridge } from "./platform/auth-session-bridge";
+import { InstanceLoginRecorder } from "./components/instance-login-recorder";
 import { WorkspaceWindowBridge } from "./platform/workspace-window-bridge";
 import { AppConnectDeepLinkBridge } from "./platform/app-connect-deep-link-bridge";
 import { IssueDeepLinkBridge } from "./platform/issue-deep-link-bridge";
@@ -634,6 +635,7 @@ export default function App() {
             localeAdapter={localeAdapter}
           >
             <DesktopAuthSessionBridge />
+            <InstanceLoginRecorder />
             <AppConnectDeepLinkBridge />
             <NativeContextMenu />
             {windowContext.kind === "main" && <DiagnosticRouteReporter />}
